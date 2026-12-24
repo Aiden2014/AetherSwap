@@ -189,56 +189,34 @@ def test_rebuild_keeps_pending_receipt_when_not_seen_anywhere(monkeypatch, tmp_p
     assert "purchases" not in replaced
 
 
-def test_fetch_sold_with_names_paginates_history(monkeypatch):
-    from app import repair_error_records
+def test_fetch_sold_with_names_delegates_to_market_history_action(monkeypatch):
+    from app import repair_error_records, steam_listings
 
-    calls = []
+    captured = {}
 
-    class FakeResponse:
-        status_code = 200
-        text = "{}"
+    def fake_fetch(cookies, debug_fn=None, sold_assetids_out=None):
+        captured["cookies"] = cookies
+        return True, {"1001": 11.5}, {"1001": "AK-47 | Redline"}, ""
 
-        def __init__(self, data):
-            self._data = data
-
-        def json(self):
-            return self._data
-
-    def row(row_id, name, price):
-        return f"""
-        <div class="market_listing_row" id="{row_id}">
-          <span class="market_listing_item_name">{name}</span>
-          <div class="market_listing_listed_date_combined">Sold</div>
-          <span class="market_listing_price">¥ {price}</span>
-        </div>
-        """
-
-    pages = [
-        {
-            "success": True,
-            "total_count": 501,
-            "results_html": row("history_row_1_0", "AK-47 | Redline", "10.00"),
-            "hovers": "CreateItemHoverFromContainer( g_rgAssets, 'history_row_1_0_name', 730, '2', '1001' );",
-        },
-        {
-            "success": True,
-            "total_count": 501,
-            "results_html": row("history_row_2_0", "USP-S | Flashback", "20.00"),
-            "hovers": "CreateItemHoverFromContainer( g_rgAssets, 'history_row_2_0_name', 730, '2', '1002' );",
-        },
-    ]
-
-    def fake_get(url, params=None, **kwargs):
-        calls.append(params["start"])
-        return FakeResponse(pages[len(calls) - 1])
-
-    monkeypatch.setattr(repair_error_records.requests, "get", fake_get)
-    monkeypatch.setattr(repair_error_records, "_load_rate_map", lambda: {})
-    monkeypatch.setattr(repair_error_records, "HISTORY_PAGE_SIZE", 500)
-    monkeypatch.setattr(repair_error_records, "HISTORY_MAX_PAGES", 5)
+    monkeypatch.setattr(steam_listings, "fetch_my_history_sales", fake_fetch)
 
     sold, names = repair_error_records._fetch_sold_with_names({"steamLoginSecure": "x"})
 
-    assert calls == [0, 500]
-    assert sold == {"1001": 11.5, "1002": 23.0}
-    assert names == {"1001": "AK-47 | Redline", "1002": "USP-S | Flashback"}
+    assert captured["cookies"] == {"steamLoginSecure": "x"}
+    assert sold == {"1001": 11.5}
+    assert names == {"1001": "AK-47 | Redline"}
+
+
+def test_fetch_sold_with_names_raises_when_history_action_fails(monkeypatch):
+    import pytest
+
+    from app import repair_error_records, steam_listings
+
+    monkeypatch.setattr(
+        steam_listings,
+        "fetch_my_history_sales",
+        lambda cookies, debug_fn=None, sold_assetids_out=None: (False, {}, {}, "未登录 Steam"),
+    )
+
+    with pytest.raises(RuntimeError, match="未登录 Steam"):
+        repair_error_records._fetch_sold_with_names({"steamLoginSecure": "x"})

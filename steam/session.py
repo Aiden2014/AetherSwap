@@ -21,12 +21,19 @@ MARKET_HEADERS = {
 
 
 class _MarketReadAdapter(requests.adapters.HTTPAdapter):
-    """Use curl_cffi Chrome impersonation for Steam market/inventory reads."""
+    """Use curl_cffi Chrome impersonation for Steam market/inventory traffic.
+
+    Steam's rebuilt market answers HTTP 429 to plain requests clients, so both
+    the market query actions (GET) and the market mutation actions (POST) have
+    to go through a browser-impersonating transport.
+    """
 
     _READ_PREFIXES = (
         "/market/listings/", "/market/pricehistory/", "/market/itemordershistogram",
-        "/market/orderbook", "/market/mylistings/", "/market/myhistory/", "/inventory/",
+        "/market/orderbook", "/market/mylistings/", "/market/myhistory/", "/market/actions",
+        "/inventory/",
     )
+    _WRITE_PATHS = ("/market/actions",)
 
     @classmethod
     def _is_market_read(cls, request) -> bool:
@@ -38,8 +45,19 @@ class _MarketReadAdapter(requests.adapters.HTTPAdapter):
             and (path in ("/market", "/market/") or path.startswith(cls._READ_PREFIXES))
         )
 
+    @classmethod
+    def _is_market_write(cls, request) -> bool:
+        parsed = urlparse(request.url)
+        return (
+            request.method == "POST"
+            and parsed.hostname == "steamcommunity.com"
+            and parsed.path.rstrip("/") in cls._WRITE_PATHS
+        )
+
     def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
-        if not self._is_market_read(request) or curl_requests is None:
+        is_read = self._is_market_read(request)
+        is_write = self._is_market_write(request)
+        if (not is_read and not is_write) or curl_requests is None:
             return super().send(
                 request, stream=stream, timeout=timeout, verify=verify,
                 cert=cert, proxies=proxies,
@@ -50,14 +68,25 @@ class _MarketReadAdapter(requests.adapters.HTTPAdapter):
             if name.lower() not in {"host", "connection", "content-length", "accept-encoding"}
         }
         try:
-            raw = curl_requests.get(
-                request.url,
-                headers=headers,
-                proxies=proxies,
-                timeout=timeout,
-                verify=verify,
-                impersonate="chrome120",
-            )
+            if is_write:
+                raw = curl_requests.post(
+                    request.url,
+                    headers=headers,
+                    data=request.body,
+                    proxies=proxies,
+                    timeout=timeout,
+                    verify=verify,
+                    impersonate="chrome120",
+                )
+            else:
+                raw = curl_requests.get(
+                    request.url,
+                    headers=headers,
+                    proxies=proxies,
+                    timeout=timeout,
+                    verify=verify,
+                    impersonate="chrome120",
+                )
         except Exception as exc:
             if isinstance(exc, requests.RequestException):
                 raise
@@ -135,6 +164,22 @@ def get_market(url, *, headers=None, cookies=None, proxies=None, timeout=15, ver
         if proxies is not None:
             kwargs["proxies"] = proxies
         return session.get(url, **kwargs)
+
+
+def post_market(url, *, json_body=None, headers=None, cookies=None, proxies=None, timeout=15, verify=False):
+    """POST a Steam market mutation through the browser-impersonating session.
+
+    Never retried: a failed write may already have reached Steam.
+    """
+    with create_steam_session(verify=verify) as session:
+        if cookies:
+            session.cookies.update(cookies)
+        kwargs = {"headers": headers, "timeout": timeout}
+        if proxies is not None:
+            kwargs["proxies"] = proxies
+        if json_body is not None:
+            kwargs["data"] = json.dumps(json_body, ensure_ascii=False, separators=(",", ":"))
+        return session.post(url, **kwargs)
 
 
 def parse_cookies(cookie_str: str) -> dict:

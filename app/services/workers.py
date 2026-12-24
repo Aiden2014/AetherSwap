@@ -367,69 +367,124 @@ def listing_check_worker() -> None:
                 log(f"[listing_check] 本地 {len(listing_idx)} 条在售, Steam 活跃 {len(active_ids)}, 可能已售 {len(not_in_active)} 条", "debug", category="steam")
             if not not_in_active:
                 continue
-            ok2, sold_map, _ = fetch_my_history_sold(cookies, debug_fn=debug_fn)
+            sold_assetids: set = set()
+            ok2, sold_map, _ = fetch_my_history_sold(
+                cookies,
+                debug_fn=debug_fn,
+                sold_assetids_out=sold_assetids,
+            )
+            # A partial set must not be trusted if the history request failed.
+            if not ok2:
+                sold_assetids.clear()
+
             seen_aids = set()
             sold_updates = 0
+            confirmed_sold_updates = 0
             for _i, p in not_in_active:
                 aid = str(p.get("assetid") or "")
                 if not aid or aid in seen_aids:
                     continue
                 seen_aids.add(aid)
                 db_id = p.get("_db_id")
-                sale_price_rounded = round(sold_map[aid], 2) if (ok2 and aid in sold_map) else None
+                confirmed_sold = aid in sold_assetids
+                if confirmed_sold:
+                    confirmed_sold_updates += 1
+                sale_price_rounded = (
+                    round(sold_map[aid], 2)
+                    if confirmed_sold and aid in sold_map
+                    else None
+                )
+
                 if db_id:
                     if sale_price_rounded is not None:
                         sold_at = time.time()
-                        update_purchase_by_id(db_id, {"sale_price": sale_price_rounded, "sold_at": sold_at, "listing": False, "listing_status": None})
+                        update_purchase_by_id(
+                            db_id,
+                            {
+                                "sale_price": sale_price_rounded,
+                                "sold_at": sold_at,
+                                "listing": False,
+                                "listing_status": None,
+                            },
+                        )
                         sold_updates += 1
+                    elif confirmed_sold:
+                        update_purchase_by_id(
+                            db_id,
+                            {"listing": False, "listing_status": "sold_pending_price"},
+                        )
                     else:
-                        update_purchase_by_id(db_id, {"listing": False, "listing_status": "error"})
+                        update_purchase_by_id(
+                            db_id,
+                            {"listing": False, "listing_status": "error"},
+                        )
                 else:
                     current = get_purchases()
-                    matched = [j for j, q in enumerate(current) if str(q.get("assetid") or "") == aid]
+                    matched = [
+                        j for j, q in enumerate(current)
+                        if str(q.get("assetid") or "") == aid
+                    ]
                     if sale_price_rounded is not None:
                         sold_at = time.time()
                         for idx in matched:
-                            update_purchase(idx, {"sale_price": sale_price_rounded, "sold_at": sold_at, "listing": False, "listing_status": None})
+                            update_purchase(
+                                idx,
+                                {
+                                    "sale_price": sale_price_rounded,
+                                    "sold_at": sold_at,
+                                    "listing": False,
+                                    "listing_status": None,
+                                },
+                            )
                         if matched:
                             sold_updates += 1
+                    elif confirmed_sold:
+                        for idx in matched:
+                            update_purchase(
+                                idx,
+                                {"listing": False, "listing_status": "sold_pending_price"},
+                            )
                     else:
                         for idx in matched:
-                            update_purchase(idx, {"listing": False, "listing_status": "error"})
-            if sold_updates > 0:
-                log(f"[listing_check] 确认售出 {sold_updates} 件，刷新库存并触发自动补挂", "info", category="steam")
+                            update_purchase(
+                                idx,
+                                {"listing": False, "listing_status": "error"},
+                            )
+
+            # Inventory must be refreshed for confirmed sales even when Steam's
+            # Sold status is known but the amount/currency is temporarily unreadable.
+            # Do not trigger auto-listing solely because a sale price is pending.
+            if confirmed_sold_updates > 0:
+                log(
+                    f"[listing_check] Steam 历史确认售出 {confirmed_sold_updates} 件，"
+                    f"其中成功回读价格 {sold_updates} 件；刷新库存",
+                    "info",
+                    category="steam",
+                )
                 ok_inv, inv_items, inv_err = scan_cs2_inventory()
                 if ok_inv:
                     set_inventory(inv_items)
-                    from app.sell_pipeline import run_sell_phase_on_inventory_update
-                    run_sell_phase_on_inventory_update(inv_items)
+                    if sold_updates > 0:
+                        from app.sell_pipeline import run_sell_phase_on_inventory_update
+                        run_sell_phase_on_inventory_update(inv_items)
                 else:
-                    log(f"[listing_check] 售出后刷新库存失败，暂不补挂: {inv_err}", "warn", category="steam")
+                    log(
+                        f"[listing_check] 售出后刷新库存失败: {inv_err}",
+                        "warn",
+                        category="steam",
+                    )
         except Exception as e:
             log(f"listing_check_worker 异常 {type(e).__name__}: {e}", "error", category="steam")
             _worker_alert("listing_check_worker", e)
             time.sleep(60)
-def _currency_code_from_price_text(text: str) -> str:
-    s = text or ""
-    if "¥" in s or "￥" in s or "CNY" in s or "RMB" in s:
-        return "CNY"
-    if "HK" in s and "$" in s:
-        return "HKD"
-    if "₹" in s:
-        return "INR"
-    if "₽" in s:
-        return "RUB"
-    if "€" in s:
-        return "EUR"
-    if "USD" in s or "US$" in s:
-        return "USD"
-    if "$" in s:
-        return "USD"
-    return "CNY"
 def _detect_account_currency_from_history() -> Optional[str]:
+    """Derive the account currency from the newest priced market history event."""
     try:
-        import requests
-        from bs4 import BeautifulSoup
+        from app.steam_listings import (
+            _currency_code_from_id,
+            _fetch_history_page,
+            _wallet_currency_id,
+        )
         cred = get_steam_credentials()
         cookies_str = cred.get("cookies") or ""
         if not cookies_str:
@@ -442,34 +497,33 @@ def _detect_account_currency_from_history() -> Optional[str]:
                 cookies_dict[k.strip()] = v.strip()
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36",
-            "Accept": "application/json,text/plain,*/*",
+            "Accept": "application/json, text/plain, */*",
             "Accept-Language": "zh-CN,zh;q=0.9",
             "X-Requested-With": "XMLHttpRequest",
+            "x-valve-request-type": "queryAction",
         }
-        params = {"query": "", "start": 0, "count": 50, "contextid": 2, "appid": 730}
-        from app.steam_listings import MYHISTORY_RENDER_URL
-        from utils.proxy_manager import get_proxy_manager
-        pm = get_proxy_manager()
-        proxies = pm.get_proxies_for_request()
-        if proxies:
-            log(f"[account_sync] _detect_account_currency: 使用代理 {proxies.get('http')}", "debug", category="proxy")
-        r = requests.get(MYHISTORY_RENDER_URL, params=params, headers=headers, cookies=cookies_dict, proxies=proxies, timeout=25)
-        if r.status_code != 200:
+        data, _err = _fetch_history_page(cookies_dict, headers, 0, 100, None)
+        if data is None:
             return None
-        data = r.json() if r.text else {}
-        if not data.get("success"):
+        from app.steam_listings import _find_history_node, _history_rows
+
+        node = _find_history_node(data)
+        if node is None:
             return None
-        html = data.get("results_html") or ""
-        if not html:
-            return None
-        soup = BeautifulSoup(html, "html.parser")
-        price_el = soup.find("span", class_="market_listing_price")
-        if not price_el:
-            return None
-        price_text = (price_el.get_text(" ", strip=True) or "").strip()
-        if not price_text:
-            return None
-        return _currency_code_from_price_text(price_text)
+        for raw in _history_rows(node):
+            if not isinstance(raw, dict):
+                continue
+            purchase = raw.get("purchase")
+            if not isinstance(purchase, dict):
+                continue
+            for key in ("received_currencyid", "currencyid"):
+                currency_id = _wallet_currency_id(purchase.get(key))
+                if currency_id is None:
+                    continue
+                code = _currency_code_from_id(currency_id)
+                if code:
+                    return code
+        return None
     except Exception:
         return None
 def _sync_account_profile_and_region(acc: dict) -> None:

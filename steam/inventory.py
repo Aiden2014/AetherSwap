@@ -1,6 +1,9 @@
 from typing import List, Optional, Tuple
 class SteamAuthExpired(Exception):
     pass
+class SteamInventoryError(Exception):
+    """The inventory read failed for a reason the caller has to surface."""
+    pass
 INVENTORY_APP_ID = 753
 INVENTORY_CONTEXT_ID = 6
 CS2_APP_ID = 730
@@ -52,6 +55,8 @@ def _fetch_full_context(
     last_assetid: Optional[str] = None
     _429_attempts = 0
     _MAX_429_RETRIES = 3
+    _5xx_attempts = 0
+    _MAX_5XX_RETRIES = 2
     while True:
         params = {
             "l": lang,
@@ -63,29 +68,52 @@ def _fetch_full_context(
             params["start_assetid"] = last_assetid
         try:
             r = session.get(url, params=params, timeout=15)
-            if r.status_code == 403:
-                raise SteamAuthExpired()
-            if r.status_code != 200:
-                if r.status_code == 429:
-                    _429_attempts += 1
-                    if _429_attempts > _MAX_429_RETRIES:
-                        return None
-                    jittered_sleep(10 * (2 ** (_429_attempts - 1)))
-                    continue
-                return None
-            try:
-                data = r.json()
-            except Exception:
-                if r.text and "login" in r.text.lower()[:8000]:
-                    raise SteamAuthExpired()
-                return None
-            valid, msg = check_session_validity(data)
-            if not valid:
-                raise SteamAuthExpired()
         except SteamAuthExpired:
             raise
+        except Exception as exc:
+            from steam.request_policy import SteamMarketCooldownActive
+
+            if isinstance(exc, SteamMarketCooldownActive):
+                raise SteamInventoryError(str(exc)) from exc
+            raise SteamInventoryError(
+                f"读取 Steam 库存异常: {type(exc).__name__}"
+            ) from exc
+        if r.status_code == 403:
+            raise SteamAuthExpired()
+        if r.status_code == 429:
+            _429_attempts += 1
+            if _429_attempts > _MAX_429_RETRIES:
+                raise SteamInventoryError(
+                    f"Steam 库存接口连续 HTTP 429，已停止自动重试（appid={app_id} context={context_id}）"
+                )
+            jittered_sleep(10 * (2 ** (_429_attempts - 1)))
+            continue
+        if 500 <= r.status_code < 600:
+            # Steam's inventory endpoint intermittently answers 5xx; a bounded
+            # retry keeps a transient server error from failing the whole scan.
+            _5xx_attempts += 1
+            if _5xx_attempts <= _MAX_5XX_RETRIES:
+                jittered_sleep(2 * _5xx_attempts)
+                continue
+            raise SteamInventoryError(
+                f"Steam 库存接口返回 HTTP {r.status_code}，已重试 {_MAX_5XX_RETRIES} 次"
+                f"（appid={app_id} context={context_id}）"
+            )
+        if r.status_code != 200:
+            raise SteamInventoryError(
+                f"Steam 库存接口返回 HTTP {r.status_code}（appid={app_id} context={context_id}）"
+            )
+        try:
+            data = r.json()
         except Exception:
-            return None
+            if r.text and "login" in r.text.lower()[:8000]:
+                raise SteamAuthExpired()
+            raise SteamInventoryError(
+                f"Steam 库存接口返回非 JSON（appid={app_id} context={context_id}）"
+            )
+        valid, msg = check_session_validity(data)
+        if not valid:
+            raise SteamAuthExpired()
         current_assets = data.get("assets") or []
         current_descs = data.get("descriptions") or []
         # Steam returns per-item wear/seed separately from descriptions. Keep
@@ -137,16 +165,20 @@ def fetch_cs2_inventory(
                 results[ctx_name] = fut.result()
             except SteamAuthExpired:
                 return {"auth_expired": True}
-            except Exception:
-                results[ctx_name] = None
+            except SteamInventoryError:
+                # Surface the real reason instead of reporting a generic failure.
+                raise
+            except Exception as exc:
+                raise SteamInventoryError(
+                    f"读取 Steam 库存异常: {type(exc).__name__}"
+                ) from exc
     for key in ("main", "secondary"):
         ctx_data = results.get(key)
         if ctx_data:
             a, d = ctx_data
             combined_assets.extend(a)
             combined_descs.extend(d)
-    if not combined_assets and not combined_descs:
-        return None
+    # An empty inventory is a valid state, not a failure.
     unique_desc = {}
     for d in combined_descs:
         cid = d.get("classid")
