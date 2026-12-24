@@ -1,175 +1,211 @@
-"""Account currency fallback for automatic and manual Steam sale readback."""
+"""Sale readback from the post-2026-11 Steam market QueryMyHistory action."""
 import json
 from types import SimpleNamespace
 
 import pytest
 
-from app import accounts, repair_error_records, steam_listings
+from app import steam_listings
 
 
 STEAM_ID = "76561198000000000"
 COOKIES = f"steamLoginSecure={STEAM_ID}%7C%7Ctest; sessionid=test"
+RATES = {"USD": 7.0, "HKD": 0.9, "INR": 0.08, "UAH": 0.18, "JPY": 0.05}
 
 
-@pytest.fixture(params=["automatic", "rebuild"])
-def history(monkeypatch, tmp_path, request):
-    account = {"id": "account-1", "steam_id": STEAM_ID, "currency_code": "USD"}
-    rates = {"USD": 7.0, "HKD": 0.9, "INR": 0.08, "UAH": 0.18}
-    monkeypatch.setattr(accounts, "get_current_account", lambda: account.copy())
-    config_dir = tmp_path / "config"
-    config_dir.mkdir()
-    (config_dir / "exchange_rate.json").write_text(json.dumps({"rates": rates}), encoding="utf-8")
-    monkeypatch.setattr(steam_listings, "__file__", str(tmp_path / "app" / "steam_listings.py"))
-    monkeypatch.setattr(repair_error_records, "_load_rate_map", lambda: rates)
-    environment = SimpleNamespace(account=account, rates=rates, on_response=lambda: None)
-
-    def read(price, cookies=COOKIES):
-        data = {
-            "success": True,
-            "total_count": 1,
-            "results_html": f"""
-                <div class="market_listing_row" id="history_row_1_0">
-                  <span class="market_listing_item_name">Test Item</span>
-                  <div class="market_listing_listed_date_combined">Sold</div>
-                  <span class="market_listing_price">{price}</span>
-                </div>
-            """,
-            "hovers": "CreateItemHoverFromContainer( g_rgAssets, 'history_row_1_0_name', 730, '2', '123' );",
-        }
-
-        def respond(*_args, **_kwargs):
-            environment.on_response()
-            return SimpleNamespace(status_code=200, text=json.dumps(data), json=lambda: data)
-
-        if request.param == "automatic":
-            monkeypatch.setattr(steam_listings, "_get_with_retry", respond)
-            ok, sold, error = steam_listings.fetch_my_history_sold(cookies)
-            assert ok, error
-        else:
-            monkeypatch.setattr(repair_error_records.requests, "get", respond)
-            sold, _ = repair_error_records._fetch_sold_with_names(
-                repair_error_records._cookies_to_dict(cookies),
-            )
-        return sold
-
-    environment.read = read
-    return environment
-
-
-@pytest.mark.parametrize("currency,expected", [("USD", 80.5), ("CNY", 11.5), (" inr ", 0.92)])
-def test_price_without_unit_uses_current_account_currency(history, currency, expected):
-    history.account["currency_code"] = currency
-
-    assert history.read(" 10.00 ") == {"123": expected}
-
-
-@pytest.mark.parametrize("price,expected", [
-    ("US$ 10.00", 80.5),
-    ("¥ 10.00", 11.5),
-    ("HK$ 10.00", 10.35),
-    ("₹ 10.00", 0.92),
-    ("₴ 10,00", 2.07),
-    ("10,00 грн.", 2.07),
-    ("UAH 10.00", 2.07),
-    ("₴ 1 234,56", 255.55),
-  ])
-def test_explicit_price_currency_takes_precedence_over_account_currency(history, price, expected):
-    history.account["currency_code"] = "JPY"
-
-    assert history.read(price) == {"123": expected}
-
-
-@pytest.mark.parametrize("context", ["no_account", "no_currency", "different_account"])
-def test_price_without_unit_is_skipped_when_account_currency_cannot_be_matched(history, context):
-    if context == "no_account":
-        history.account.clear()
-    elif context == "no_currency":
-        history.account.pop("currency_code")
-    else:
-        history.account.update(id="account-2", steam_id="76561198000000001", currency_code="INR")
-
-    assert history.read("10.00") == {}
-
-
-def test_current_account_currency_is_captured_before_history_request(history):
-    history.on_response = lambda: history.account.update(
-        id="account-2", steam_id="76561198000000001", currency_code="INR",
-    )
-
-    assert history.read("10.00") == {"123": 80.5}
-
-
-def test_unknown_cookie_account_does_not_use_selected_accounts_currency(history):
-    assert history.read("10.00", cookies="steamLoginSecure=unknown; sessionid=test") == {}
-
-
-def test_missing_exchange_rate_does_not_record_foreign_amount_as_cny(history):
-    history.account["currency_code"] = "SGD"
-
-    assert history.read("10.00") == {}
-
-
-def test_unknown_explicit_unit_is_not_treated_as_an_unlabelled_price(history):
-    assert history.read("XYZ 10.00") == {}
-
-
-def test_explicit_cny_price_still_works_without_current_account(history):
-    history.account.clear()
-
-    assert history.read("¥ 10.00") == {"123": 11.5}
-
-
-
-def test_sold_assetids_are_collected_even_when_currency_rate_is_missing(monkeypatch, tmp_path):
-    account = {"id": "account-1", "steam_id": STEAM_ID, "currency_code": "UAH"}
-    monkeypatch.setattr(accounts, "get_current_account", lambda: account.copy())
-
-    config_dir = tmp_path / "config"
-    config_dir.mkdir()
-    (config_dir / "exchange_rate.json").write_text(json.dumps({"rates": {}}), encoding="utf-8")
-    monkeypatch.setattr(steam_listings, "__file__", str(tmp_path / "app" / "steam_listings.py"))
-
-    data = {
-        "success": True,
-        "total_count": 1,
-        "results_html": """
-            <div class="market_listing_row" id="history_row_1_0">
-              <div class="market_listing_listed_date_combined">Sold</div>
-              <span class="market_listing_price">₴ 10,00</span>
-            </div>
-        """,
-        "hovers": "CreateItemHoverFromContainer( g_rgAssets, 'history_row_1_0_name', 730, '2', '123' );",
+def _sale(assetid="123", *, cents=1000, currencyid=2023, name="Test Item", event_type=3):
+    # Every real event carries its own listingid / time_event; derive both
+    # deterministically so distinct assets never collapse into one event key.
+    fingerprint = sum(ord(ch) for ch in assetid)
+    return {
+        "event_type": event_type,
+        "time_event": 1780982631 + fingerprint,
+        "time_listing": 1780982000,
+        "listing": {
+            "listingid": f"5535255570675079{fingerprint:02d}",
+            "asset": {"appid": 730, "contextid": "2", "id": assetid, "classid": "1", "instanceid": "0"},
+        },
+        "description": {"name": name, "market_hash_name": name},
+        "purchase": {"received_amount": cents, "received_currencyid": currencyid},
     }
 
-    monkeypatch.setattr(
-        steam_listings,
-        "_get_with_retry",
-        lambda *_args, **_kwargs: SimpleNamespace(
-            status_code=200,
-            text=json.dumps(data),
-            json=lambda: data,
-        ),
+
+def _pages(monkeypatch, tmp_path, pages):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "exchange_rate.json").write_text(json.dumps({"rates": RATES}), encoding="utf-8")
+    monkeypatch.setattr(steam_listings, "__file__", str(tmp_path / "app" / "steam_listings.py"))
+
+    sent = []
+    remaining = list(pages)
+
+    def respond(url, params, headers, cookies, debug_fn):
+        sent.append(params)
+        data = remaining.pop(0) if remaining else {"eResult": 1, "rgItems": [], "cTotal": 0}
+        return SimpleNamespace(status_code=200, text=json.dumps(data), json=lambda: data)
+
+    monkeypatch.setattr(steam_listings, "_get_with_retry", respond)
+    return sent
+
+
+def _page(events, c_total=None, key="rgItems"):
+    total = len(events) if c_total is None else c_total
+    return {"eResult": 1, key: events, "cTotal": total}
+
+
+def test_sale_price_is_converted_from_received_amount(monkeypatch, tmp_path):
+    _pages(monkeypatch, tmp_path, [_page([_sale(cents=1000, currencyid=2023)])])
+
+    ok, sold, err = steam_listings.fetch_my_history_sold(COOKIES)
+
+    assert ok, err
+    # 1000 minor units of CNY (id 23) = 10.00 CNY, grossed up by the 15% fees.
+    assert sold == {"123": 11.5}
+
+
+def test_foreign_sale_price_uses_the_event_currency(monkeypatch, tmp_path):
+    _pages(monkeypatch, tmp_path, [_page([_sale(cents=1000, currencyid=2001)])])
+
+    ok, sold, err = steam_listings.fetch_my_history_sold(COOKIES)
+
+    assert ok, err
+    assert sold == {"123": 80.5}
+
+
+def test_zero_decimal_currency_is_not_divided(monkeypatch, tmp_path):
+    _pages(monkeypatch, tmp_path, [_page([_sale(cents=1000, currencyid=2008)])])
+
+    ok, sold, err = steam_listings.fetch_my_history_sold(COOKIES)
+
+    assert ok, err
+    assert sold == {"123": 57.5}
+
+
+def test_purchase_and_listing_events_are_not_treated_as_sales(monkeypatch, tmp_path):
+    _pages(
+        monkeypatch,
+        tmp_path,
+        [_page([_sale(assetid="buy", event_type=4), _sale(assetid="listed", event_type=2)])],
     )
+
+    ok, sold, err = steam_listings.fetch_my_history_sold(COOKIES)
+
+    assert ok, err
+    assert sold == {}
+
+
+def test_missing_exchange_rate_keeps_the_sale_but_skips_the_price(monkeypatch, tmp_path):
+    _pages(monkeypatch, tmp_path, [_page([_sale(cents=1000, currencyid=2013)])])
 
     sold_assetids = set()
-    ok, sold, error = steam_listings.fetch_my_history_sold(
-        COOKIES,
-        sold_assetids_out=sold_assetids,
+    ok, sold, err = steam_listings.fetch_my_history_sold(
+        COOKIES, sold_assetids_out=sold_assetids
     )
 
-    assert ok, error
+    assert ok, err
     assert sold == {}
     assert sold_assetids == {"123"}
 
 
-@pytest.mark.parametrize(
-    "raw,expected",
-    [
-        ("₴ 1 234,56 грн.", 1234.56),
-        ("UAH 1,234.56", 1234.56),
-        ("1.234,56 грн.", 1234.56),
-        ("10,00", 10.0),
-    ],
-)
-def test_localized_history_amount_parser(raw, expected):
-    assert steam_listings._parse_history_price_amount(raw) == expected
+def test_unknown_currency_id_is_not_booked_as_a_price(monkeypatch, tmp_path):
+    _pages(monkeypatch, tmp_path, [_page([_sale(cents=1000, currencyid=2999)])])
+
+    sold_assetids = set()
+    ok, sold, err = steam_listings.fetch_my_history_sold(
+        COOKIES, sold_assetids_out=sold_assetids
+    )
+
+    assert ok, err
+    assert sold == {}
+    assert sold_assetids == {"123"}
+
+
+def test_history_pages_in_50_aligned_hundreds(monkeypatch, tmp_path):
+    sent = _pages(
+        monkeypatch,
+        tmp_path,
+        [
+            _page([_sale(assetid="a")], c_total=150),
+            _page([_sale(assetid="b")], c_total=150),
+        ],
+    )
+
+    ok, sold, err = steam_listings.fetch_my_history_sold(COOKIES)
+
+    assert ok, err
+    assert sold == {"a": 11.5, "b": 11.5}
+    assert [json.loads(p["qp"]) for p in sent] == [[0, 100], [100, 100]]
+
+
+def test_history_names_are_returned_for_repair(monkeypatch, tmp_path):
+    _pages(monkeypatch, tmp_path, [_page([_sale(name="AK-47 | Redline")])])
+
+    ok, sold, names, err = steam_listings.fetch_my_history_sales(COOKIES)
+
+    assert ok, err
+    assert names == {"123": "AK-47 | Redline"}
+
+
+def test_history_stops_when_a_page_repeats_the_previous_events(monkeypatch, tmp_path):
+    repeated = _sale(assetid="a")
+    sent = _pages(
+        monkeypatch,
+        tmp_path,
+        [_page([repeated], c_total=500), _page([repeated], c_total=500)],
+    )
+
+    ok, sold, err = steam_listings.fetch_my_history_sold(COOKIES)
+
+    assert ok, err
+    assert sold == {"a": 11.5}
+    # The second page added nothing new, so paging stopped instead of looping.
+    assert len(sent) == 2
+
+
+def test_history_accepts_a_nested_action_payload(monkeypatch, tmp_path):
+    nested = {"data": _page([_sale()])}
+    _pages(monkeypatch, tmp_path, [nested])
+
+    ok, sold, err = steam_listings.fetch_my_history_sold(COOKIES)
+
+    assert ok, err
+    assert sold == {"123": 11.5}
+
+
+def test_history_still_accepts_the_legacy_rgevents_key(monkeypatch, tmp_path):
+    _pages(monkeypatch, tmp_path, [_page([_sale()], key="rgEvents")])
+
+    ok, sold, err = steam_listings.fetch_my_history_sold(COOKIES)
+
+    assert ok, err
+    assert sold == {"123": 11.5}
+
+
+def test_history_refuses_rows_that_are_not_events(monkeypatch, tmp_path):
+    # A listings row must never be booked as a sale.
+    listing_row = {"listing": {"listingid": "1", "asset": {"id": "123"}}, "description": {}}
+    _pages(monkeypatch, tmp_path, [_page([listing_row])])
+
+    ok, sold, err = steam_listings.fetch_my_history_sold(COOKIES)
+
+    assert ok is False
+    assert sold == {}
+    assert "不是历史事件" in err
+
+
+def test_missing_login_cookie_is_rejected_without_a_request(monkeypatch, tmp_path):
+    def explode(*_args, **_kwargs):
+        raise AssertionError("Steam must not be called without a login cookie")
+
+    monkeypatch.setattr(steam_listings, "_get_with_retry", explode)
+
+    assert steam_listings.fetch_my_history_sold("sessionid=test") == (False, {}, "未登录 Steam")
+
+
+def test_unsuccessful_eresult_is_reported_as_a_failure(monkeypatch, tmp_path):
+    _pages(monkeypatch, tmp_path, [{"eResult": 21, "rgItems": []}])
+
+    ok, sold, err = steam_listings.fetch_my_history_sold(COOKIES)
+
+    assert ok is False
+    assert sold == {}
+    assert "eResult=21" in err

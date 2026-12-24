@@ -3,10 +3,11 @@ import html
 import json
 import re
 import time
+from urllib.parse import urlencode
 import requests
 import urllib3
 from bs4 import BeautifulSoup
-from steam.session import parse_cookies
+from steam.session import parse_cookies, get_market
 from steam.request_policy import SteamMarketCooldownActive, check_steam_market_cooldown, steam_market_cooldown
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 _HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
@@ -103,6 +104,16 @@ _CURRENCY_MAP = {
 }
 _NO_DIVIDE_CURRENCIES = {8, 16, 15}
 
+# Steam rebuilt the community market (2026-11-23): the market page no longer
+# exposes g_rgWalletInfo, and store.steampowered.com/cart/ no longer exposes
+# data-store_user_config/webapi_token, so both legacy currency paths are dead.
+# The market orderbook query action still reports the currency prices are
+# settled in via eCurrency, which uses the same enum as wallet_currency.
+_MARKET_ORDERBOOK_URL = "https://steamcommunity.com/market/orderbook"
+_STORE_WALLET_INFO_URL = "https://store.steampowered.com/api/getfundwalletinfo"
+_CURRENCY_PROBE_APPID = 730
+_CURRENCY_PROBE_ITEM = "AK-47 | Redline (Field-Tested)"
+
 _COUNTRY_CODE_KEYS = (
     "country_code",
     "country",
@@ -189,6 +200,89 @@ def get_base_auth_status(cookies_raw: str, *, require_country: bool = False):
         return jwt_token, country_code, config_data
     except Exception as e:
         raise RuntimeError(f"获取底层鉴权失败: {e}") from e
+def _wallet_result(currency_id: int, balance_raw: int, wallet_country: str = "") -> dict:
+    currency_info = _CURRENCY_MAP.get(currency_id)
+    if not currency_info:
+        raise RuntimeError(f"未知 Steam 钱包币种 ID: {currency_id}")
+    code, symbol = currency_info
+    display = (
+        f"{symbol}{balance_raw:,}"
+        if currency_id in _NO_DIVIDE_CURRENCIES
+        else f"{symbol}{balance_raw / 100.0:.2f}"
+    )
+    return {
+        "balance_raw": balance_raw,
+        "balance_display": display,
+        "currency_code": code,
+        "currency_symbol": symbol,
+        "currency_id": currency_id,
+        "wallet_country": wallet_country,
+        "country_code": wallet_country,
+    }
+
+
+def _fetch_market_settlement_currency_id(cookies: dict, proxies) -> int:
+    """Read the settlement currency from the new Steam market orderbook query."""
+    qp = json.dumps(
+        [_CURRENCY_PROBE_APPID, _CURRENCY_PROBE_ITEM],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    url = f"{_MARKET_ORDERBOOK_URL}?{urlencode({'q': 'Load', 'qp': qp})}"
+    resp = get_market(
+        url,
+        headers={
+            **_HEADERS,
+            "Accept": "application/json, text/plain, */*",
+            "X-Requested-With": "XMLHttpRequest",
+            "x-valve-request-type": "queryAction",
+            "Referer": "https://steamcommunity.com/market/",
+        },
+        cookies=cookies,
+        proxies=proxies,
+        timeout=15,
+        verify=False,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"Steam 市场订单簿返回 HTTP {resp.status_code}")
+    payload = resp.json()
+    node = payload
+    while isinstance(node, dict) and "eCurrency" not in node:
+        nested = node.get("data")
+        if not isinstance(nested, dict):
+            break
+        node = nested
+    if not isinstance(node, dict) or "eCurrency" not in node:
+        raise RuntimeError("Steam 市场订单簿未返回结算币种")
+    currency_id = int(node.get("eCurrency") or 0)
+    if currency_id <= 0:
+        raise RuntimeError("Steam 市场订单簿未返回结算币种")
+    return currency_id
+
+
+def _fetch_store_wallet_balance(cookies: dict, proxies) -> tuple:
+    """Best-effort wallet balance/country from the store wallet info endpoint."""
+    resp = requests.get(
+        _STORE_WALLET_INFO_URL,
+        cookies=cookies,
+        headers=_HEADERS,
+        proxies=proxies,
+        verify=False,
+        timeout=15,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"Steam 商店钱包接口返回 HTTP {resp.status_code}")
+    data = resp.json()
+    if not isinstance(data, dict) or data.get("success") != 1:
+        raise RuntimeError("Steam 商店钱包接口返回失败")
+    wallet = data.get("user_wallet")
+    if not isinstance(wallet, dict):
+        raise RuntimeError("Steam 商店钱包接口未返回钱包信息")
+    balance_raw = int(wallet.get("amount") or 0)
+    country = _normalize_country_code(data.get("country_code"))
+    return balance_raw, country
+
+
 def get_wallet_balance(cookies_raw: str) -> dict:
     check_steam_market_cooldown()
     cookies = _build_cookies(cookies_raw)
@@ -241,6 +335,22 @@ def get_wallet_balance(cookies_raw: str) -> dict:
         raise
     except Exception:
         pass
+    market_currency_id = 0
+    try:
+        check_steam_market_cooldown()
+        market_currency_id = _fetch_market_settlement_currency_id(cookies, proxies)
+    except SteamMarketCooldownActive:
+        raise
+    except Exception:
+        market_currency_id = 0
+    if market_currency_id > 0:
+        balance_raw = 0
+        wallet_country = ""
+        try:
+            balance_raw, wallet_country = _fetch_store_wallet_balance(cookies, proxies)
+        except Exception:
+            pass
+        return _wallet_result(market_currency_id, balance_raw, wallet_country)
     try:
         check_steam_market_cooldown()
         jwt_token, _, _ = get_base_auth_status(cookies_raw)

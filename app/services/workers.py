@@ -477,27 +477,14 @@ def listing_check_worker() -> None:
             log(f"listing_check_worker 异常 {type(e).__name__}: {e}", "error", category="steam")
             _worker_alert("listing_check_worker", e)
             time.sleep(60)
-def _currency_code_from_price_text(text: str) -> str:
-    s = text or ""
-    if "¥" in s or "￥" in s or "CNY" in s or "RMB" in s:
-        return "CNY"
-    if "HK" in s and "$" in s:
-        return "HKD"
-    if "₹" in s:
-        return "INR"
-    if "₽" in s:
-        return "RUB"
-    if "€" in s:
-        return "EUR"
-    if "USD" in s or "US$" in s:
-        return "USD"
-    if "$" in s:
-        return "USD"
-    return "CNY"
 def _detect_account_currency_from_history() -> Optional[str]:
+    """Derive the account currency from the newest priced market history event."""
     try:
-        import requests
-        from bs4 import BeautifulSoup
+        from app.steam_listings import (
+            _currency_code_from_id,
+            _fetch_history_page,
+            _wallet_currency_id,
+        )
         cred = get_steam_credentials()
         cookies_str = cred.get("cookies") or ""
         if not cookies_str:
@@ -510,34 +497,33 @@ def _detect_account_currency_from_history() -> Optional[str]:
                 cookies_dict[k.strip()] = v.strip()
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36",
-            "Accept": "application/json,text/plain,*/*",
+            "Accept": "application/json, text/plain, */*",
             "Accept-Language": "zh-CN,zh;q=0.9",
             "X-Requested-With": "XMLHttpRequest",
+            "x-valve-request-type": "queryAction",
         }
-        params = {"query": "", "start": 0, "count": 50, "contextid": 2, "appid": 730}
-        from app.steam_listings import MYHISTORY_RENDER_URL
-        from utils.proxy_manager import get_proxy_manager
-        pm = get_proxy_manager()
-        proxies = pm.get_proxies_for_request()
-        if proxies:
-            log(f"[account_sync] _detect_account_currency: 使用代理 {proxies.get('http')}", "debug", category="proxy")
-        r = requests.get(MYHISTORY_RENDER_URL, params=params, headers=headers, cookies=cookies_dict, proxies=proxies, timeout=25)
-        if r.status_code != 200:
+        data, _err = _fetch_history_page(cookies_dict, headers, 0, 100, None)
+        if data is None:
             return None
-        data = r.json() if r.text else {}
-        if not data.get("success"):
+        from app.steam_listings import _find_history_node, _history_rows
+
+        node = _find_history_node(data)
+        if node is None:
             return None
-        html = data.get("results_html") or ""
-        if not html:
-            return None
-        soup = BeautifulSoup(html, "html.parser")
-        price_el = soup.find("span", class_="market_listing_price")
-        if not price_el:
-            return None
-        price_text = (price_el.get_text(" ", strip=True) or "").strip()
-        if not price_text:
-            return None
-        return _currency_code_from_price_text(price_text)
+        for raw in _history_rows(node):
+            if not isinstance(raw, dict):
+                continue
+            purchase = raw.get("purchase")
+            if not isinstance(purchase, dict):
+                continue
+            for key in ("received_currencyid", "currencyid"):
+                currency_id = _wallet_currency_id(purchase.get(key))
+                if currency_id is None:
+                    continue
+                code = _currency_code_from_id(currency_id)
+                if code:
+                    return code
+        return None
     except Exception:
         return None
 def _sync_account_profile_and_region(acc: dict) -> None:

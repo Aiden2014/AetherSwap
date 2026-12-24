@@ -152,90 +152,117 @@ def test_delist_reports_remote_success_when_local_update_fails(monkeypatch):
     assert "勿重复下架" in result["warning"]
 
 
-@pytest.mark.parametrize(
-    ("response_text", "error_fragment"),
-    [
-        (
-            "<html><title>Sign In</title><form id='login_form'></form></html>",
-            "Cookie",
-        ),
-        ("failure", "下架失败"),
-    ],
-)
-def test_delist_rejects_obvious_failure_after_http_200(
-    monkeypatch,
-    response_text,
-    error_fragment,
-):
+def _prepare_delist(monkeypatch, *, cancel_response, listing_index=None):
     from app import steam_delist
 
-    class Response:
-        status_code = 200
-
-        def __init__(self):
-            self.text = response_text
-
-        def json(self):
-            raise ValueError("not json")
-
-    class Session:
-        def __init__(self):
-            self.headers = {}
-            self.cookies = {}
-            self.verify = True
-
-        def get(self, *args, **kwargs):
-            if kwargs.get("params"):
-                return type(
-                    "ListingsResponse",
-                    (),
-                    {
-                        "status_code": 200,
-                        "json": lambda self: {
-                            "success": True,
-                            "listings": [
-                                {
-                                    "listingid": "listing-1",
-                                    "asset": {
-                                        "id": "asset-old",
-                                        "appid": "730",
-                                        "contextid": "2",
-                                        "classid": "class-1",
-                                        "instanceid": "0",
-                                    },
-                                }
-                            ],
-                        },
-                    },
-                )()
-            raise AssertionError("unexpected GET")
-
-        def post(self, *args, **kwargs):
-            return Response()
-
+    index = listing_index if listing_index is not None else {
+        "asset-old": {
+            "listingid": "listing-1",
+            "classid": "class-1",
+            "instanceid": "0",
+            "appid": "730",
+            "contextid": "2",
+            "category": "active",
+        }
+    }
     monkeypatch.setattr(
         steam_delist,
         "get_steam",
-        lambda: {
-            "cookies": "steamLoginSecure=token; sessionid=session",
-            "steam_id": "steam-id",
-        },
+        lambda: {"cookies": "steamLoginSecure=token; sessionid=session", "steam_id": "steam-id"},
     )
-    monkeypatch.setattr(steam_delist.requests, "Session", Session)
+    monkeypatch.setattr(steam_delist, "_fetch_listing_index", lambda cookies: (index, ""))
+    monkeypatch.setattr(steam_delist, "create_market_session", lambda *a, **k: object())
     monkeypatch.setattr(
         steam_delist,
         "_get_assetids_by_class_instance",
         lambda *args, **kwargs: set(),
     )
+    monkeypatch.setattr(steam_delist, "post_market", lambda *args, **kwargs: cancel_response)
+    return steam_delist
 
-    ok, new_assetid, error = steam_delist.delist_item(
-        "asset-old",
-        "Test Item",
-    )
+
+class _Response:
+    def __init__(self, status_code=200, payload=None, raises=False):
+        self.status_code = status_code
+        self._payload = payload
+        self._raises = raises
+
+    def json(self):
+        if self._raises:
+            raise ValueError("not json")
+        return self._payload
+
+
+@pytest.mark.parametrize(
+    ("cancel_response", "error_fragment"),
+    [
+        (_Response(401, {"data": 21}), "Cookie"),
+        (_Response(429, None), "限流"),
+        (_Response(200, {"data": 8}), "code=8"),
+        (_Response(200, None, raises=True), "结果未知"),
+    ],
+)
+def test_delist_rejects_everything_but_a_confirmed_cancel(
+    monkeypatch,
+    cancel_response,
+    error_fragment,
+):
+    steam_delist = _prepare_delist(monkeypatch, cancel_response=cancel_response)
+
+    ok, new_assetid, error = steam_delist.delist_item("asset-old", "Test Item")
 
     assert ok is False
     assert new_assetid is None
     assert error_fragment in error
+
+
+def test_delist_reports_missing_listing_without_touching_steam(monkeypatch):
+    from app import steam_delist
+
+    monkeypatch.setattr(
+        steam_delist,
+        "get_steam",
+        lambda: {"cookies": "steamLoginSecure=token; sessionid=session", "steam_id": "steam-id"},
+    )
+    monkeypatch.setattr(steam_delist, "_fetch_listing_index", lambda cookies: ({}, ""))
+    monkeypatch.setattr(
+        steam_delist,
+        "post_market",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("Steam must not be called without a listing id")
+        ),
+    )
+
+    ok, new_assetid, error = steam_delist.delist_item("asset-old", "Test Item")
+
+    assert ok is False
+    assert new_assetid is None
+    assert "未找到 assetid asset-old" in error
+
+
+def test_delist_submits_cancel_sell_listing_once(monkeypatch):
+    from app import steam_delist
+
+    calls = []
+    steam_delist = _prepare_delist(
+        monkeypatch,
+        cancel_response=_Response(200, {"data": 1}),
+    )
+
+    def record(url, **kwargs):
+        calls.append((url, kwargs))
+        return _Response(200, {"data": 1})
+
+    monkeypatch.setattr(steam_delist, "post_market", record)
+
+    ok, _new_assetid, _error = steam_delist.delist_item("asset-old", "Test Item")
+
+    assert ok is True
+    assert len(calls) == 1
+    url, kwargs = calls[0]
+    assert url == steam_delist.MARKET_ACTIONS_URL
+    assert kwargs["json_body"] == {"m": "CancelSellListing", "mp": ["listing-1"]}
+    assert kwargs["headers"]["x-valve-request-type"] == "mutationAction"
 
 
 def test_inventory_query_distinguishes_failure_from_empty_inventory():

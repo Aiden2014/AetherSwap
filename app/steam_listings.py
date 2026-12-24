@@ -1,16 +1,15 @@
 import json
-import re
 import time
 from typing import Callable, Dict, Optional, Set, Tuple
-from urllib.parse import unquote
+from urllib.parse import urlencode
 import requests
-from bs4 import BeautifulSoup
 STEAM_REQUEST_TIMEOUT = 25
 STEAM_REQUEST_TIMEOUT = 25
 STEAM_REQUEST_RETRIES = 2
 STEAM_REQUEST_RETRY_DELAY = 3
 from utils.proxy_manager import get_proxy_manager
 from steam.request_policy import check_steam_market_cooldown, steam_market_cooldown
+from steam.session import get_market
 try:
     import urllib3
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -18,18 +17,34 @@ except Exception:
     pass
 MYLISTINGS_URL = "https://steamcommunity.com/market/mylistings/"
 MYLISTINGS_HTML_URL = "https://steamcommunity.com/market/mylistings/"
-MYHISTORY_RENDER_URL = "https://steamcommunity.com/market/myhistory/render/"
+MARKET_ACTIONS_URL = "https://steamcommunity.com/market/actions"
+MYLISTINGS_PAGE_SIZE = 50
+MYLISTINGS_MAX_PAGES = 200
+HISTORY_PAGE_SIZE = 100
+HISTORY_MAX_PAGES = 400
+SALE_EVENT_TYPE = 3
+CURRENCYID_BASE = 2000
 RETRY_STATUS_CODES = (502, 503, 504)
 def _get_with_retry(url: str, params: dict, headers: dict, cookies: dict, debug_fn: Optional[Callable[[str], None]]) -> requests.Response:
     last_err = None
     pm = get_proxy_manager()
+    full_url = f"{url}?{urlencode(params)}" if params else url
     for attempt in range(STEAM_REQUEST_RETRIES + 1):
         check_steam_market_cooldown()
         try:
             proxies = pm.get_proxies_for_request(failed=(attempt > 0))
             if proxies:
                 _debug(debug_fn, f"[Steam 请求] 正在使用代理池 {proxies.get('http')} 访问: {url}")
-            r = requests.get(url, params=params, headers=headers, cookies=cookies, proxies=proxies, verify=False, timeout=STEAM_REQUEST_TIMEOUT)
+            # Steam's rebuilt market answers HTTP 429 to plain requests clients,
+            # so market reads must go through the browser-impersonating session.
+            r = get_market(
+                full_url,
+                headers=headers,
+                cookies=cookies,
+                proxies=proxies,
+                timeout=STEAM_REQUEST_TIMEOUT,
+                verify=False,
+            )
             if r.status_code == 429:
                 steam_market_cooldown.defer(r.headers.get("Retry-After"))
                 return r
@@ -149,6 +164,156 @@ def _parse_sell_listings_from_html(html: str, debug_fn: Optional[Callable[[str],
         if h:
             name_by_assetid[aid] = h
     return assetids, name_by_assetid
+def _iter_action_listing_items(data: dict):
+    """Yield (listingid, item) from either the new rgItems or legacy rgListings shape."""
+    items = data.get("rgItems")
+    if items is None:
+        items = data.get("rgListings")
+    if isinstance(items, dict):
+        for key, info in items.items():
+            if isinstance(info, dict):
+                yield str(key), info
+    elif isinstance(items, list):
+        for info in items:
+            if isinstance(info, dict):
+                yield "", info
+
+
+def _action_listing_id(info: dict) -> str:
+    listing = info.get("listing")
+    for source in (listing, info):
+        if not isinstance(source, dict):
+            continue
+        for key in ("listingid", "listing_id"):
+            value = str(source.get(key) or "").strip()
+            if value:
+                return value
+    return ""
+
+
+def _action_listing_assetid(info: dict) -> str:
+    listing = info.get("listing")
+    assets = [info.get("asset")]
+    if isinstance(listing, dict):
+        assets.append(listing.get("asset"))
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        for key in ("id", "assetid"):
+            value = str(asset.get(key) or "").strip()
+            if value:
+                return value
+    for source in (listing, info):
+        if not isinstance(source, dict):
+            continue
+        for key in ("assetid", "asset_id"):
+            value = str(source.get(key) or "").strip()
+            if value:
+                return value
+    return ""
+
+
+def _action_listing_name(info: dict) -> str:
+    for source in (info.get("description"), info.get("asset"), info):
+        if not isinstance(source, dict):
+            continue
+        for key in ("market_hash_name", "market_name", "name"):
+            value = str(source.get(key) or "").strip()
+            if value:
+                return value
+    return ""
+
+
+def _fetch_my_listings_via_actions(
+    cookies: dict, headers: dict, debug_fn: Optional[Callable[[str], None]]
+) -> Tuple[bool, Set[str], str, Dict[str, str]]:
+    """Read active sell listings from the post-2026-11 Steam market query action.
+
+    Steam retired /market/mylistings/ (now HTTP 404) when the market was rebuilt.
+    The replacement is GET /market/actions?q=QueryMyListings, which must be paged
+    in fixed 50-item steps and returns {"data":{"eResult":1,"rgItems":[],"cTotal":N}}.
+    """
+    assetids: Set[str] = set()
+    name_by_assetid: Dict[str, str] = {}
+    seen_listing_ids: Set[str] = set()
+    total: Optional[int] = None
+    start = 0
+    action_headers = {
+        **headers,
+        "Accept": "application/json, text/plain, */*",
+        "X-Requested-With": "XMLHttpRequest",
+        "x-valve-request-type": "queryAction",
+    }
+    for _ in range(MYLISTINGS_MAX_PAGES):
+        qp = json.dumps(
+            [start, MYLISTINGS_PAGE_SIZE, {"bGetAllData": True, "category": "active"}],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        r = _get_with_retry(
+            MARKET_ACTIONS_URL,
+            {"q": "QueryMyListings", "qp": qp},
+            action_headers,
+            cookies,
+            debug_fn,
+        )
+        if r is None:
+            return False, set(), "Steam 在售接口无响应", {}
+        if r.status_code == 401:
+            return False, set(), "未登录 Steam", {}
+        if r.status_code != 200:
+            return False, set(), f"HTTP {r.status_code}", {}
+        try:
+            payload = r.json()
+        except Exception:
+            return False, set(), "Steam 在售接口返回非 JSON", {}
+        if not isinstance(payload, dict):
+            return False, set(), "Steam 在售接口返回格式异常", {}
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            data = payload
+        e_result = data.get("eResult")
+        if e_result is not None:
+            try:
+                if int(e_result) != 1:
+                    return False, set(), f"Steam 在售接口返回 eResult={e_result}", {}
+            except (TypeError, ValueError):
+                return False, set(), f"Steam 在售接口返回 eResult={e_result}", {}
+        if total is None:
+            raw_total = data.get("cTotal", data.get("cTotalListings"))
+            try:
+                total = int(raw_total)
+            except (TypeError, ValueError):
+                total = 0
+        page_items = 0
+        for key, info in _iter_action_listing_items(data):
+            page_items += 1
+            listing_id = _action_listing_id(info) or key
+            if listing_id:
+                if listing_id in seen_listing_ids:
+                    continue
+                seen_listing_ids.add(listing_id)
+            aid = _action_listing_assetid(info)
+            if not aid:
+                continue
+            assetids.add(aid)
+            name = _action_listing_name(info)
+            if name:
+                name_by_assetid[aid] = name
+        if page_items == 0:
+            break
+        if data.get("bMore") is False:
+            break
+        start += MYLISTINGS_PAGE_SIZE
+        if total and start >= total:
+            break
+    if total and total > 0 and not assetids:
+        # Steam reported listings but none carried an asset id. Treating that as
+        # "nothing is listed" would make the sell pipeline double-list items.
+        return False, set(), "Steam 在售接口未返回可用的 assetid", {}
+    return True, assetids, "", name_by_assetid
+
+
 def fetch_my_listings(cookies, debug_fn: Optional[Callable[[str], None]] = None) -> Tuple[bool, Set[str], str, Dict[str, str]]:
     try:
         c = _cookies_to_dict(cookies)
@@ -159,9 +324,19 @@ def fetch_my_listings(cookies, debug_fn: Optional[Callable[[str], None]] = None)
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         }
+        ok_actions, action_assetids, err_actions, action_names = _fetch_my_listings_via_actions(
+            c, headers, debug_fn
+        )
+        if ok_actions:
+            _debug(
+                debug_fn,
+                f"[mylistings] 新版在售接口 在售 {len(action_assetids)} 个, 有名称 {len(action_names)} 个",
+            )
+            return True, action_assetids, "", action_names
+        _debug(debug_fn, f"[mylistings] 新版在售接口失败({err_actions})，回退旧版页面解析")
         r = _get_with_retry(MYLISTINGS_HTML_URL, {"tab": "sell"}, headers, c, debug_fn)
         if r.status_code != 200:
-            return False, set(), f"HTTP {r.status_code}", {}
+            return False, set(), err_actions or f"HTTP {r.status_code}", {}
         html = r.text or ""
         assetids, name_by_assetid = _parse_sell_listings_from_html(html, debug_fn)
         if not assetids and "g_rgListingInfo" not in html:
@@ -188,91 +363,265 @@ def fetch_my_listings(cookies, debug_fn: Optional[Callable[[str], None]] = None)
                     _debug(debug_fn, f"[mylistings] 在售 {len(assetids)} 个")
                     return True, assetids, "", {}
         if not assetids:
-            return False, set(), "未解析到在售列表", {}
+            return False, set(), err_actions or "未解析到在售列表", {}
         _debug(debug_fn, f"[mylistings] 在售 {len(assetids)} 个, 有名称 {len(name_by_assetid)} 个")
         return True, assetids, "", name_by_assetid
     except Exception as e:
         _debug(debug_fn, f"[mylistings] 异常: {type(e).__name__}: {e}")
         return False, set(), str(e)[:120], {}
-_HOVER_PATTERN = re.compile(
-    r"CreateItemHoverFromContainer\s*\(\s*g_rgAssets\s*,\s*'(history_row_\d+_\d+)_name'\s*,\s*(\d+)\s*,\s*'(\d+)'\s*,\s*'(\d+)'"
-)
 
 
-def _history_account_currency(cookies: dict) -> Optional[str]:
-    from app.accounts import get_current_account
-
-    account = get_current_account() or {}
-    cookie_steam_id = unquote(str(cookies.get("steamLoginSecure") or "")).partition("||")[0]
-    if not cookie_steam_id.isdigit() or cookie_steam_id != str(account.get("steam_id") or ""):
+def _whole_cents(value) -> Optional[int]:
+    if isinstance(value, bool):
         return None
-    return str(account.get("currency_code") or "").strip().upper() or None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    return None
 
 
-def _currency_code_from_price_text(text: str, account_currency: Optional[str] = None) -> Optional[str]:
-    s = (text or "").strip()
-    upper = s.upper()
-    # Ukrainian Steam wallets may label prices with the symbol, ISO code,
-    # or localized abbreviation. Detect these before the numeric fallback.
-    if "₴" in s or "ГРН" in upper or re.search(r"(?<![A-Z])UAH(?![A-Z])", upper):
-        return "UAH"
-    if "¥" in s or "￥" in s or "CNY" in upper or "RMB" in upper:
-        return "CNY"
-    if "HK" in s and "$" in s:
-        return "HKD"
-    if "₹" in s:
-        return "INR"
-    if "₽" in s:
-        return "RUB"
-    if "€" in s:
-        return "EUR"
-    if "USD" in s or "US$" in s:
-        return "USD"
-    if "$" in s:
-        return "USD"
-    return account_currency if re.fullmatch(r"[\d\s.,+-]+", s) else None
-
-
-def _parse_history_price_amount(raw_text: str) -> Optional[float]:
-    """Parse Steam localized prices while preserving decimal/grouping separators."""
-    compact = re.sub(r"[^0-9,.-]", "", raw_text or "").strip()
-    compact = re.sub(r"[,.]+$", "", compact)
-    if not compact:
+def _wallet_currency_id(currencyid) -> Optional[int]:
+    """Steam market amounts carry currencyid = 2000 + wallet currency enum."""
+    raw = _whole_cents(currencyid)
+    if raw is None or raw <= CURRENCYID_BASE:
         return None
+    return raw - CURRENCYID_BASE
 
-    negative = compact.startswith("-")
-    compact = compact.lstrip("-")
-    if not compact:
-        return None
 
-    comma_pos = compact.rfind(",")
-    dot_pos = compact.rfind(".")
-    if comma_pos >= 0 and dot_pos >= 0:
-        # The last punctuation mark is the decimal separator.
-        decimal_pos = max(comma_pos, dot_pos)
-        integer_part = re.sub(r"[,.]", "", compact[:decimal_pos])
-        fraction_part = re.sub(r"[,.]", "", compact[decimal_pos + 1:])
-        normalized = f"{integer_part or '0'}.{fraction_part}" if fraction_part else integer_part
-    elif comma_pos >= 0 or dot_pos >= 0:
-        separator = "," if comma_pos >= 0 else "."
-        parts = compact.split(separator)
-        if len(parts) == 2 and 1 <= len(parts[1]) <= 2:
-            normalized = f"{parts[0] or '0'}.{parts[1]}"
-        elif len(parts) > 2 and 1 <= len(parts[-1]) <= 2:
-            normalized = f"{''.join(parts[:-1]) or '0'}.{parts[-1]}"
-        else:
-            # A three-digit suffix is treated as a thousands group.
-            normalized = "".join(parts)
-    else:
-        normalized = compact
+def _currency_code_from_id(currency_id: int) -> Optional[str]:
+    from app.gift_engine import _CURRENCY_MAP
 
+    info = _CURRENCY_MAP.get(currency_id)
+    return info[0] if info else None
+
+
+def _major_amount(currency_id: int, cents: int) -> float:
+    from app.gift_engine import _NO_DIVIDE_CURRENCIES
+
+    return float(cents) if currency_id in _NO_DIVIDE_CURRENCIES else cents / 100.0
+
+
+def _history_rate_map() -> Dict[str, float]:
     try:
-        value = float(normalized)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if negative or value <= 0:
-        return None
-    return value
+        from pathlib import Path
+
+        base_dir = Path(__file__).resolve().parent.parent / "config"
+        fx_file = base_dir / "exchange_rate.json"
+        if fx_file.exists():
+            with open(fx_file, "r", encoding="utf-8") as f:
+                fx = json.load(f)
+            if isinstance(fx, dict) and isinstance(fx.get("rates"), dict):
+                return {
+                    str(k).strip().upper(): float(v)
+                    for k, v in fx["rates"].items()
+                    if isinstance(v, (int, float))
+                }
+    except Exception:
+        pass
+    return {}
+
+
+def _fetch_history_page(
+    cookies: dict, headers: dict, start: int, count: int, debug_fn: Optional[Callable[[str], None]]
+) -> Tuple[Optional[dict], str]:
+    qp = json.dumps([start, count], ensure_ascii=False, separators=(",", ":"))
+    r = _get_with_retry(
+        MARKET_ACTIONS_URL, {"q": "QueryMyHistory", "qp": qp}, headers, cookies, debug_fn
+    )
+    if r is None:
+        return None, "Steam 历史接口无响应"
+    if r.status_code == 401:
+        return None, "未登录 Steam"
+    if r.status_code != 200:
+        return None, f"HTTP {r.status_code}"
+    try:
+        payload = r.json()
+    except Exception:
+        return None, "Steam 历史接口返回非 JSON"
+    if not isinstance(payload, dict):
+        return None, "Steam 历史接口返回格式异常"
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        data = payload
+    e_result = data.get("eResult")
+    if e_result is not None:
+        try:
+            if int(e_result) != 1:
+                return None, f"Steam 历史接口返回 eResult={e_result}"
+        except (TypeError, ValueError):
+            return None, f"Steam 历史接口返回 eResult={e_result}"
+    return data, ""
+
+
+def _find_history_node(data):
+    """Return the dict that carries the history rows, regardless of nesting.
+
+    The rebuilt market answers QueryMyHistory with rgItems/cTotal; older builds
+    used rgEvents. Accept both, newest name first.
+    """
+    node = data
+    for _ in range(5):
+        if not isinstance(node, dict):
+            return None
+        if isinstance(node.get("rgItems"), list):
+            return node
+        if isinstance(node.get("rgEvents"), list):
+            return node
+        node = node.get("data")
+    return None
+
+
+def _history_rows(node) -> list:
+    rows = node.get("rgItems")
+    if not isinstance(rows, list):
+        rows = node.get("rgEvents")
+    return rows if isinstance(rows, list) else []
+
+
+def _history_event(raw: dict) -> dict:
+    """Normalise one history row into the fields the sale readback needs."""
+    listing = raw.get("listing")
+    listing = listing if isinstance(listing, dict) else {}
+    description = raw.get("description")
+    description = description if isinstance(description, dict) else {}
+    purchase = raw.get("purchase")
+    purchase = purchase if isinstance(purchase, dict) else {}
+    asset = listing.get("asset")
+    if not isinstance(asset, dict):
+        asset = raw.get("asset")
+    asset = asset if isinstance(asset, dict) else {}
+    return {
+        "event_type": raw.get("event_type"),
+        "time_event": raw.get("time_event"),
+        "listingid": str(listing.get("listingid") or raw.get("listingid") or "").strip(),
+        "asset": asset,
+        "description": description,
+        "purchase": purchase,
+        "recognisable": "event_type" in raw or bool(purchase),
+    }
+
+
+def fetch_my_history_sales(
+    cookies,
+    debug_fn: Optional[Callable[[str], None]] = None,
+    sold_assetids_out: Optional[Set[str]] = None,
+) -> Tuple[bool, Dict[str, float], Dict[str, str], str]:
+    """Read confirmed Steam market sales from the post-2026-11 QueryMyHistory action.
+
+    /market/myhistory/render/ was retired with the market rebuild and now answers
+    HTTP 404. The replacement returns the rows in rgItems with a cTotal count and
+    only accepts 50-aligned start offsets, so pages are requested 100 at a time.
+    A sale is event_type 3 and the money lives in
+    purchase.received_amount / purchase.received_currencyid.
+    """
+    try:
+        c = _cookies_to_dict(cookies)
+        if not c.get("steamLoginSecure"):
+            _debug(debug_fn, "[myhistory] 无 steamLoginSecure，未登录")
+            return False, {}, {}, "未登录 Steam"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36",
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "X-Requested-With": "XMLHttpRequest",
+            "x-valve-request-type": "queryAction",
+        }
+        rate_map = _history_rate_map()
+        sold: Dict[str, float] = {}
+        sold_names: Dict[str, str] = {}
+        sale_rows = 0
+        seen_events: Set[str] = set()
+        start = 0
+        total = None
+        for _ in range(HISTORY_MAX_PAGES):
+            data, err = _fetch_history_page(c, headers, start, HISTORY_PAGE_SIZE, debug_fn)
+            if data is None:
+                return False, {}, {}, err
+            node = _find_history_node(data)
+            if node is None:
+                keys = sorted(data.keys()) if isinstance(data, dict) else []
+                _debug(debug_fn, f"[myhistory] 未找到事件列表, 响应字段: {keys[:20]}")
+                return False, {}, {}, f"Steam 历史接口未返回事件列表（响应字段: {keys[:12]}）"
+            if total is None:
+                raw_total = node.get("cTotal", data.get("cTotal"))
+                try:
+                    total = int(raw_total)
+                except (TypeError, ValueError):
+                    total = 0
+            rows = _history_rows(node)
+            if not rows:
+                break
+            new_events = 0
+            for raw in rows:
+                if not isinstance(raw, dict):
+                    continue
+                event = _history_event(raw)
+                if not event["recognisable"]:
+                    sample = sorted(raw.keys())[:12]
+                    _debug(debug_fn, f"[myhistory] 行不是历史事件, 字段: {sample}")
+                    return False, {}, {}, f"Steam 历史接口返回的不是历史事件（行字段: {sample}）"
+                event_key = f"{event['listingid']}|{event['time_event']}"
+                if event_key in seen_events:
+                    continue
+                seen_events.add(event_key)
+                new_events += 1
+                if event["event_type"] != SALE_EVENT_TYPE:
+                    continue
+                asset = event["asset"]
+                assetid = str(asset.get("id") or asset.get("assetid") or "").strip()
+                if not assetid:
+                    continue
+                sale_rows += 1
+                # Preserve the authoritative sale signal even when the price cannot
+                # be converted; the caller can show "price pending".
+                if sold_assetids_out is not None:
+                    sold_assetids_out.add(assetid)
+                description = event["description"]
+                if description:
+                    name = str(
+                        description.get("market_hash_name")
+                        or description.get("market_name")
+                        or description.get("name")
+                        or ""
+                    ).strip()
+                    if name:
+                        sold_names[assetid] = name
+                purchase = event["purchase"]
+                if not purchase:
+                    continue
+                cents = _whole_cents(purchase.get("received_amount"))
+                currency_id = _wallet_currency_id(purchase.get("received_currencyid"))
+                if cents is None or cents <= 0 or currency_id is None:
+                    _debug(debug_fn, f"[myhistory] 成交金额或币种缺失，跳过价格回读: assetid={assetid}")
+                    continue
+                cur_code = _currency_code_from_id(currency_id)
+                if not cur_code:
+                    _debug(debug_fn, f"[myhistory] 未知币种 ID {currency_id}，跳过价格回读")
+                    continue
+                raw_amount = _major_amount(currency_id, cents)
+                cny_raw = raw_amount
+                if cur_code != "CNY":
+                    rate = rate_map.get(cur_code)
+                    if not rate or rate <= 0:
+                        _debug(debug_fn, f"[myhistory] 缺少 {cur_code} 汇率，跳过该条价格回读")
+                        continue
+                    cny_raw = raw_amount * rate
+                sold[assetid] = round(cny_raw * 1.15, 2)
+            if new_events == 0:
+                break
+            start += HISTORY_PAGE_SIZE
+            if total and start >= total:
+                break
+        _debug(
+            debug_fn,
+            f"[myhistory] 售出事件 {sale_rows} 条, 可回读价格 {len(sold)} 条, "
+            f"示例: {list(sold.items())[:5]}",
+        )
+        return True, sold, sold_names, ""
+    except Exception as e:
+        _debug(debug_fn, f"[myhistory] 异常: {type(e).__name__}: {e}")
+        return False, {}, {}, str(e)[:120]
 
 
 def fetch_my_history_sold(
@@ -280,122 +629,5 @@ def fetch_my_history_sold(
     debug_fn: Optional[Callable[[str], None]] = None,
     sold_assetids_out: Optional[Set[str]] = None,
 ) -> Tuple[bool, Dict[str, float], str]:
-    try:
-        c = _cookies_to_dict(cookies)
-        if not c.get("steamLoginSecure"):
-            _debug(debug_fn, "[myhistory] 无 steamLoginSecure，未登录")
-            return False, {}, "未登录 Steam"
-        account_currency = _history_account_currency(c)
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-            "Accept-Language": "zh-CN,zh;q=0.9",
-            "X-Requested-With": "XMLHttpRequest",
-        }
-        params = {"query": "", "start": 0, "count": 100, "contextid": 2, "appid": 730}
-        r = _get_with_retry(MYHISTORY_RENDER_URL, params, headers, c, debug_fn)
-        _debug(debug_fn, f"[myhistory] 请求 status={r.status_code}")
-        if r.status_code != 200:
-            return False, {}, f"HTTP {r.status_code}"
-        data = r.json() if r.text else {}
-        if not data.get("success"):
-            _debug(debug_fn, f"[myhistory] success=false, message={data.get('message', '')}")
-            return False, {}, data.get("message", "请求失败")
-        _parse_assets_730_2(data, debug_fn)
-        hovers = data.get("hovers") or ""
-        row_to_assetid = {}
-        for m in _HOVER_PATTERN.finditer(hovers):
-            row_id = m.group(1)
-            asset_id = m.group(4)
-            row_to_assetid[row_id] = str(asset_id)
-        _debug(debug_fn, f"[myhistory] hovers 解析 row->assetid 共 {len(row_to_assetid)} 条, 示例 key: {list(row_to_assetid.keys())[:3]}")
-        sold = {}
-        html = data.get("results_html") or ""
-        if not html:
-            _debug(debug_fn, "[myhistory] results_html 为空")
-            return True, sold, ""
-        rate_map: Dict[str, float] = {}
-        try:
-            from pathlib import Path
-            base_dir = Path(__file__).resolve().parent.parent / "config"
-            fx_file = base_dir / "exchange_rate.json"
-            if fx_file.exists():
-                with open(fx_file, "r", encoding="utf-8") as f:
-                    fx = json.load(f)
-                if isinstance(fx, dict) and isinstance(fx.get("rates"), dict):
-                    rate_map = {k: float(v) for k, v in fx["rates"].items() if isinstance(v, (int, float))}
-            rate_map = {str(k).strip().upper(): v for k, v in rate_map.items()}
-            if rate_map:
-                _debug(debug_fn, f"[myhistory] 汇率读取完成, 可用币种: {list(rate_map.keys())[:5]}")
-        except Exception:
-            rate_map = {}
-        soup = BeautifulSoup(html, "html.parser")
-        rows = [div for div in soup.find_all("div", class_="market_listing_row") if (div.get("id") or "").startswith("history_row_")]
-        _debug(debug_fn, f"[myhistory] results_html 中 history_row_ 行数: {len(rows)}")
-        hover_hits = 0
-        fallback_hits = 0
-        sold_rows = 0
-        for row in rows:
-            row_id = row.get("id") or ""
-            assetid = row_to_assetid.get(row_id)
-            if not assetid:
-                row_str = str(row)
-                fallback = re.search(r"assetid[\"']?\s*[:=]\s*[\"']?(\d+)[\"']?", row_str, re.I)
-                if fallback:
-                    assetid = str(fallback.group(1))
-                    fallback_hits += 1
-                else:
-                    link = row.find("a", href=re.compile(r"assetid=\d+"))
-                    if link and link.get("href"):
-                        ma = re.search(r"assetid=(\d+)", link["href"])
-                        if ma:
-                            assetid = str(ma.group(1))
-                            fallback_hits += 1
-                if not assetid:
-                    continue
-            else:
-                assetid = str(assetid)
-                hover_hits += 1
-            status_div = row.find("div", class_="market_listing_listed_date_combined")
-            status_text = (status_div.get_text(strip=True) or "") if status_div else ""
-            if not any(s in status_text for s in ("Sold", "已售出", "出售")):
-                continue
-            sold_rows += 1
-            # Preserve the authoritative Sold signal even if the price cannot
-            # be parsed or converted; the caller can show "price pending".
-            if sold_assetids_out is not None:
-                sold_assetids_out.add(assetid)
-            price_el = row.find("span", class_="market_listing_price")
-            if not price_el:
-                continue
-            raw_text = price_el.get_text(" ", strip=True) or ""
-            cur_code = _currency_code_from_price_text(raw_text, account_currency)
-            if not cur_code:
-                _debug(
-                    debug_fn,
-                    f"[myhistory] 无法确认成交币种，跳过该条价格回读: "
-                    f"raw_price={raw_text!r}, account_currency={account_currency!r}",
-                )
-                continue
-            raw = _parse_history_price_amount(raw_text)
-            if raw is None:
-                _debug(debug_fn, f"[myhistory] 成交价格金额无法解析，跳过: {raw_text!r}")
-                continue
-
-            cny_raw = raw
-            if cur_code != "CNY":
-                rate = rate_map.get(cur_code)
-                if not rate or rate <= 0:
-                    _debug(
-                        debug_fn,
-                        f"[myhistory] 缺少 {cur_code} 汇率，跳过该条价格回读",
-                    )
-                    continue
-                cny_raw = raw * rate
-                _debug(debug_fn, f"[myhistory] {cur_code} {raw} -> CNY {cny_raw:.4f}")
-            sold[assetid] = round(cny_raw * 1.15, 2)
-        _debug(debug_fn, f"[myhistory] 行->assetid: hover {hover_hits}, fallback {fallback_hits}; Sold 行 {sold_rows}, sold_map 条数 {len(sold)}, 示例: {list(sold.items())[:5]}")
-        return True, sold, ""
-    except Exception as e:
-        _debug(debug_fn, f"[myhistory] 异常: {type(e).__name__}: {e}")
-        return False, {}, str(e)[:120]
+    ok, sold, _names, err = fetch_my_history_sales(cookies, debug_fn, sold_assetids_out)
+    return ok, sold, err
