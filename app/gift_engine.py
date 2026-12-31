@@ -7,7 +7,8 @@ from urllib.parse import urlencode
 import requests
 import urllib3
 from bs4 import BeautifulSoup
-from steam.session import parse_cookies, get_market
+from steam.client import _extract_ssr_queries
+from steam.session import get_market, parse_cookies, steam_login_cookie_expired
 from steam.request_policy import SteamMarketCooldownActive, check_steam_market_cooldown, steam_market_cooldown
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 _HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
@@ -104,7 +105,7 @@ _CURRENCY_MAP = {
 }
 _NO_DIVIDE_CURRENCIES = {8, 16, 15}
 
-# Steam 钱包接口只返回地区代码，不直接给出币种；该地区未开通钱包时用本地币种兜底。
+# 未开通钱包时，仅为展示提供地区对应的币种。
 _COUNTRY_FALLBACK_CURRENCY = {
     "CN": "CNY",
 }
@@ -120,32 +121,58 @@ def _currency_id_for_code(code: str) -> int:
     return 0
 
 
+def _fragment_wallet_queries(text: str):
+    """解析外层被截断的 queryData，只允许同一对象内的兄弟字段配对。"""
+    fragment = html.unescape(text)
+    for _ in range(3):
+        if '"state"' in fragment:
+            break
+        fragment = re.sub(r'\\(["\\])', r'\1', fragment)
+
+    decoder = json.JSONDecoder()
+    sibling = re.compile(r'\s*,\s*"(\w+)"\s*:\s*')
+    for first in re.finditer(r'"(state|queryKey)"\s*:\s*', fragment):
+        query = {}
+        field = first
+        while field and field[1] not in query:
+            try:
+                value, end = decoder.raw_decode(fragment, field.end())
+            except ValueError:
+                break
+            query[field[1]] = value
+            if "state" in query and "queryKey" in query:
+                yield query
+                break
+            # raw_decode 停在字段值之后。若遇到 } 或 ]，禁止跨查询继续寻找。
+            field = sibling.match(fragment, end)
+
+
 def _parse_market_ssr_wallet(text: str) -> dict:
-    """解析社区市场页（React SSR）内嵌的 CurrentUserWalletDetails 数据。
+    """只读取 CurrentUserWalletDetails 自己的查询结果。"""
+    key = "CurrentUserWalletDetails"
+    if not text or key not in text:
+        return {}
+    queries = _extract_ssr_queries(text) or _fragment_wallet_queries(text)
+    for query in queries:
+        if not isinstance(query, dict):
+            continue
+        query_key = query.get("queryKey")
+        if query_key != key and not (isinstance(query_key, list) and key in query_key):
+            continue
+        state = query.get("state")
+        if not isinstance(state, dict) or state.get("status", "success") != "success":
+            continue
+        data = state.get("data")
+        if not isinstance(data, dict) or data.get("success", 1) not in (1, "1"):
+            continue
+        if isinstance(data.get("data"), dict):
+            data = data["data"]
+        if "has_wallet" in data:
+            return data
+    return {}
 
-    Steam 已移除旧版 g_rgWalletInfo 全局变量，钱包状态改为 React Query
-    预置状态，形如 {"has_wallet": false, "user_country_code": "CN", ...}。
-    """
-    if not text:
-        return {}
-    idx = text.find("CurrentUserWalletDetails")
-    if idx < 0:
-        return {}
-    window = text[max(0, idx - 3000):idx].replace('\\"', '"')
-    start = window.rfind('{"has_wallet":')
-    if start < 0:
-        return {}
-    try:
-        data, _end = json.JSONDecoder().raw_decode(window[start:])
-    except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
 
-# Steam rebuilt the community market (2026-11-23): the market page no longer
-# exposes g_rgWalletInfo, and store.steampowered.com/cart/ no longer exposes
-# data-store_user_config/webapi_token, so both legacy currency paths are dead.
-# The market orderbook query action still reports the currency prices are
-# settled in via eCurrency, which uses the same enum as wallet_currency.
+# 访客的订单簿币种可能由出口 IP 决定，仅作展示提示。
 _MARKET_ORDERBOOK_URL = "https://steamcommunity.com/market/orderbook"
 _STORE_WALLET_INFO_URL = "https://store.steampowered.com/api/getfundwalletinfo"
 _CURRENCY_PROBE_APPID = 730
@@ -216,7 +243,17 @@ def _extract_country_code(page_text: str, config_data: dict = None) -> str:
     return ""
 
 
+def _check_wallet_response(resp) -> None:
+    if resp.status_code == 429:
+        headers = getattr(resp, "headers", None) or {}
+        delay = steam_market_cooldown.defer(headers.get("Retry-After"))
+        raise SteamMarketCooldownActive(delay)
+    if resp.status_code != 200:
+        raise requests.HTTPError(f"Steam 钱包查询返回 HTTP {resp.status_code}")
+
+
 def get_base_auth_status(cookies_raw: str, *, require_country: bool = False):
+    check_steam_market_cooldown()
     url = f"https://store.steampowered.com/cart/?_t={int(time.time() * 1000)}"
     cookies = _build_cookies(cookies_raw)
     from utils.proxy_manager import get_proxy_manager
@@ -224,6 +261,7 @@ def get_base_auth_status(cookies_raw: str, *, require_country: bool = False):
     try:
         proxies = pm.get_proxies_for_request()
         resp = requests.get(url, cookies=cookies, headers=_HEADERS, proxies=proxies, verify=False, timeout=15)
+        _check_wallet_response(resp)
         page_text = resp.text or ""
         jwt_token = ""
         config_data = _extract_store_user_config(page_text)
@@ -235,31 +273,92 @@ def get_base_auth_status(cookies_raw: str, *, require_country: bool = False):
         if not country_code:
             country_code = "CN"
         return jwt_token, country_code, config_data
+    except SteamMarketCooldownActive:
+        raise
     except Exception as e:
         raise RuntimeError(f"获取底层鉴权失败: {e}") from e
-def _wallet_result(currency_id: int, balance_raw: int, wallet_country: str = "") -> dict:
+
+
+def _wallet_result(currency_id: int, balance_raw: int | None, wallet_country: str,
+                   *, source: str, verified: bool, available: bool | None = True) -> dict:
     currency_info = _CURRENCY_MAP.get(currency_id)
     if not currency_info:
         raise RuntimeError(f"未知 Steam 钱包币种 ID: {currency_id}")
     code, symbol = currency_info
-    display = (
-        f"{symbol}{balance_raw:,}"
-        if currency_id in _NO_DIVIDE_CURRENCIES
-        else f"{symbol}{balance_raw / 100.0:.2f}"
-    )
+    if balance_raw is None:
+        display = "余额未知"
+    elif currency_id in _NO_DIVIDE_CURRENCIES:
+        display = f"{symbol}{balance_raw:,}"
+    else:
+        display = f"{symbol}{balance_raw / 100.0:.2f}"
     return {
         "balance_raw": balance_raw,
+        "balance_known": balance_raw is not None,
         "balance_display": display,
         "currency_code": code,
         "currency_symbol": symbol,
         "currency_id": currency_id,
+        "currency_source": source,
+        "currency_verified": verified,
+        "wallet_available": available,
         "wallet_country": wallet_country,
         "country_code": wallet_country,
     }
 
 
+def verified_wallet_currency(wallet: dict) -> str:
+    """账号写入和交易共用的币种校验，余额是否可读与币种验证相互独立。"""
+    code = str(wallet.get("currency_code") or "").strip().upper()
+    currency_id = wallet.get("currency_id")
+    if (wallet.get("currency_verified") is not True or wallet.get("wallet_available") is False
+            or type(currency_id) is not int or currency_id not in _CURRENCY_MAP
+            or _CURRENCY_MAP[currency_id][0] != code):
+        raise RuntimeError("无法验证 Steam 钱包结算币种，请检查登录状态及钱包是否已开通")
+    return code
+
+
+def _wallet_country(data: dict) -> str:
+    for key in ("wallet_country_code", "wallet_country", "country", "country_code", "user_country_code"):
+        code = _normalize_country_code(data.get(key))
+        if code:
+            return code
+    return ""
+
+
+def _wallet_amount(data: dict) -> int | None:
+    amount = data.get("wallet_balance", data.get("balance", data.get("amount")))
+    delayed = data.get("wallet_delayed_balance", data.get("delayed_balance", 0))
+    if not all(re.fullmatch(r"[0-9]+", str(value)) for value in (amount, delayed)):
+        return None
+    return int(amount) + int(delayed)
+
+
+def _account_wallet_result(data: dict, source: str) -> dict | None:
+    if data.get("success", 1) not in (1, "1") or data.get("has_wallet", True) not in (True, "true", "1"):
+        return None
+    currency_id = None
+    for key in ("wallet_currency", "wallet_currency_id", "currency", "currency_id",
+                "wallet_currency_code", "currency_code"):
+        value = data.get(key)
+        if value in (None, "", 0, "0"):
+            continue
+        raw = str(value).strip()
+        candidate = int(raw) if raw.isdecimal() else _currency_id_for_code(raw)
+        if not candidate:
+            raise RuntimeError(f"未知 Steam 钱包币种: {raw}")
+        if candidate not in _CURRENCY_MAP:
+            raise RuntimeError(f"未知 Steam 钱包币种 ID: {candidate}")
+        if currency_id is not None and candidate != currency_id:
+            raise RuntimeError("Steam 钱包结算币种字段不一致")
+        currency_id = candidate
+    if currency_id is None:
+        return None
+    return _wallet_result(currency_id, _wallet_amount(data), _wallet_country(data),
+                          source=source, verified=True)
+
+
 def _fetch_market_settlement_currency_id(cookies: dict, proxies) -> int:
-    """Read the settlement currency from the new Steam market orderbook query."""
+    """Read the market display currency, which may belong to a guest session."""
     qp = json.dumps(
         [_CURRENCY_PROBE_APPID, _CURRENCY_PROBE_ITEM],
         ensure_ascii=False,
@@ -280,8 +379,7 @@ def _fetch_market_settlement_currency_id(cookies: dict, proxies) -> int:
         timeout=15,
         verify=False,
     )
-    if resp.status_code != 200:
-        raise RuntimeError(f"Steam 市场订单簿返回 HTTP {resp.status_code}")
+    _check_wallet_response(resp)
     payload = resp.json()
     node = payload
     while isinstance(node, dict) and "eCurrency" not in node:
@@ -291,189 +389,150 @@ def _fetch_market_settlement_currency_id(cookies: dict, proxies) -> int:
         node = nested
     if not isinstance(node, dict) or "eCurrency" not in node:
         raise RuntimeError("Steam 市场订单簿未返回结算币种")
-    currency_id = int(node.get("eCurrency") or 0)
-    if currency_id <= 0:
+    raw = str(node.get("eCurrency") or "")
+    if not raw.isdecimal() or int(raw) <= 0:
         raise RuntimeError("Steam 市场订单簿未返回结算币种")
-    return currency_id
+    return int(raw)
 
 
-def _fetch_store_wallet_balance(cookies: dict, proxies) -> tuple:
-    """Best-effort wallet balance/country from the store wallet info endpoint."""
+def _store_wallet_matches_session(data: dict, wallet: dict, cookies_raw: str) -> bool:
+    """匿名响应也可能包含 user_wallet，要求服务端明确登录或回显同一账号。"""
+    from app.services.steam_auth import steam_id_from_cookie_str
+
+    steam_id = steam_id_from_cookie_str(cookies_raw)
+    if not steam_id or steam_id == "0" or steam_login_cookie_expired(cookies_raw):
+        return False
+    confirmed = False
+    for fields in (data, wallet):
+        for key in ("logged_in", "is_logged_in", "loggedin"):
+            if key in fields:
+                if fields[key] not in (True, "true", "1"):
+                    return False
+                confirmed = True
+        for key in ("steamid", "steam_id", "accountid", "account_id"):
+            if key in fields:
+                expected = _steamid64_to_accountid(steam_id) if key.startswith("account") else int(steam_id)
+                if expected <= 0 or str(fields[key]) != str(expected):
+                    return False
+                confirmed = True
+    return confirmed
+
+
+def _fetch_store_wallet_balance(cookies_raw: str, proxies) -> dict:
+    check_steam_market_cooldown()
     resp = requests.get(
-        _STORE_WALLET_INFO_URL,
-        cookies=cookies,
-        headers=_HEADERS,
-        proxies=proxies,
-        verify=False,
-        timeout=15,
+        _STORE_WALLET_INFO_URL, cookies=_build_cookies(cookies_raw), headers=_HEADERS,
+        proxies=proxies, verify=False, timeout=15,
     )
-    if resp.status_code != 200:
-        raise RuntimeError(f"Steam 商店钱包接口返回 HTTP {resp.status_code}")
+    _check_wallet_response(resp)
     data = resp.json()
     if not isinstance(data, dict) or data.get("success") != 1:
-        raise RuntimeError("Steam 商店钱包接口返回失败")
+        return {}
     wallet = data.get("user_wallet")
-    if not isinstance(wallet, dict):
-        raise RuntimeError("Steam 商店钱包接口未返回钱包信息")
-    balance_raw = int(wallet.get("amount") or 0)
-    country = _normalize_country_code(data.get("country_code"))
-    return balance_raw, country
+    if not isinstance(wallet, dict) or not _store_wallet_matches_session(data, wallet, cookies_raw):
+        return {}
+    return {"country_code": data.get("country_code"), **wallet}
+
+
+def _fetch_api_wallet(cookies_raw: str, proxies) -> dict:
+    jwt_token, _, _ = get_base_auth_status(cookies_raw)
+    if not jwt_token:
+        return {}
+    check_steam_market_cooldown()
+    resp = requests.get(
+        "https://api.steampowered.com/IWalletService/GetWalletDetails/v1",
+        params={"access_token": jwt_token}, headers=_HEADERS,
+        proxies=proxies, verify=False, timeout=15,
+    )
+    _check_wallet_response(resp)
+    payload = resp.json()
+    data = payload.get("response") if isinstance(payload, dict) else None
+    return data if isinstance(data, dict) else {}
 
 
 def get_wallet_balance(cookies_raw: str) -> dict:
+    """返回钱包显示信息。交易须校验 currency_verified，未知金额以 None 表示。"""
     check_steam_market_cooldown()
     cookies = _build_cookies(cookies_raw)
     from utils.proxy_manager import get_proxy_manager
-    pm = get_proxy_manager()
-    proxies = pm.get_proxies_for_request()
-    unknown_currency_id = None
+    proxies = get_proxy_manager().get_proxies_for_request()
     market_text = ""
     try:
         resp = requests.get(
             "https://steamcommunity.com/market/",
             cookies=cookies,
             headers={**_HEADERS, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
-            proxies=proxies,
-            verify=False,
-            timeout=15,
+            proxies=proxies, verify=False, timeout=15,
         )
+        _check_wallet_response(resp)
         market_text = resp.text or ""
-        if resp.status_code == 429:
-            steam_market_cooldown.defer(resp.headers.get("Retry-After"))
-            check_steam_market_cooldown()
-        m = re.search(r'g_rgWalletInfo\s*=\s*(\{[^;]+\})', resp.text)
-        if m:
-            wallet = json.loads(m.group(1))
-            if wallet.get("success") == 1 or "wallet_balance" in wallet:
-                balance_raw  = int(wallet.get("wallet_balance", 0))
-                delayed_raw  = int(wallet.get("wallet_delayed_balance", 0))
-                total_raw    = balance_raw + delayed_raw
-                currency_id  = int(wallet.get("wallet_currency", 0))
-                wallet_country = _normalize_country_code(wallet.get("wallet_country"))
-                currency_info = _CURRENCY_MAP.get(currency_id)
-                if not currency_info:
-                    if currency_id > 0:
-                        unknown_currency_id = currency_id
-                    raise RuntimeError(f"未知 Steam 钱包币种 ID: {currency_id}")
-                code, symbol = currency_info
-                display = (
-                    f"{symbol}{total_raw:,}"
-                    if currency_id in _NO_DIVIDE_CURRENCIES
-                    else f"{symbol}{total_raw / 100.0:.2f}"
-                )
-                return {
-                    "balance_raw": total_raw,
-                    "balance_display": display,
-                    "currency_code": code,
-                    "currency_symbol": symbol,
-                    "currency_id": currency_id,
-                    "wallet_country": wallet_country,
-                    "country_code": wallet_country,
-                }
     except SteamMarketCooldownActive:
         raise
-    except Exception:
+    except requests.RequestException:
         pass
-    market_wallet = _parse_market_ssr_wallet(market_text)
-    market_wallet_missing = False
-    market_wallet_country = ""
-    if market_wallet and not bool(market_wallet.get("has_wallet")):
-        market_wallet_missing = True
-        market_wallet_country = _normalize_country_code(
-            market_wallet.get("wallet_country_code")
-            or market_wallet.get("user_country_code")
-        )
-        if not market_wallet.get("has_wallet_in_other_regions"):
-            # 余额为 0 且未开通钱包时 Steam 不返回币种；地区币种由本地钱包决定，
-            # 这里仅在明确地区时兜底，避免把未知地区误判成别的币种。
-            fallback_code = _COUNTRY_FALLBACK_CURRENCY.get(market_wallet_country)
-            fallback_id = _currency_id_for_code(fallback_code) if fallback_code else 0
+
+    match = re.search(r'g_rgWalletInfo\s*=\s*(\{[^;]+\})', market_text)
+    if match:
+        try:
+            legacy = json.loads(match.group(1))
+        except ValueError:
+            legacy = None
+        if isinstance(legacy, dict) and ("success" in legacy or "wallet_balance" in legacy):
+            result = _account_wallet_result(legacy, "market_legacy")
+            if result:
+                return result
+
+    ssr = _parse_market_ssr_wallet(market_text)
+    missing = ssr.get("has_wallet") in (False, "false", "0")
+    if missing:
+        country = _wallet_country(ssr)
+        if ssr.get("has_wallet_in_other_regions", False) in (False, "false", "0"):
+            fallback_id = _currency_id_for_code(_COUNTRY_FALLBACK_CURRENCY.get(country))
             if fallback_id:
-                symbol = _CURRENCY_MAP[fallback_id][1]
-                display = (
-                    f"{symbol}0"
-                    if fallback_id in _NO_DIVIDE_CURRENCIES
-                    else f"{symbol}0.00"
-                )
-                return {
-                    "balance_raw": 0,
-                    "balance_display": display,
-                    "currency_code": fallback_code,
-                    "currency_symbol": symbol,
-                    "currency_id": fallback_id,
-                    "wallet_country": market_wallet_country,
-                    "country_code": market_wallet_country,
-                    "wallet_available": False,
-                }
-    market_currency_id = 0
+                return _wallet_result(fallback_id, 0, country, source="country_fallback",
+                                      verified=False, available=False)
+    else:
+        result = _account_wallet_result(ssr, "market_ssr")
+        if result:
+            return result
+
+    # 仅传输或解析失败允许换源。账号返回的未知币种不能被后续结果覆盖。
+    try:
+        api_wallet = _fetch_api_wallet(cookies_raw, proxies)
+    except SteamMarketCooldownActive:
+        raise
+    except (requests.RequestException, ValueError, RuntimeError):
+        api_wallet = {}
+    result = _account_wallet_result(api_wallet, "wallet_api")
+    if result:
+        return result
+
+    try:
+        store = _fetch_store_wallet_balance(cookies_raw, proxies)
+    except SteamMarketCooldownActive:
+        raise
+    except (requests.RequestException, ValueError, RuntimeError):
+        store = {}
+    result = _account_wallet_result(store, "store_wallet")
+    if result:
+        return result
+    if missing:
+        raise RuntimeError(
+            "该账号尚未开通 Steam 钱包"
+            f"（地区 {country or '未知'}），无法确认结算币种"
+        )
+
     try:
         check_steam_market_cooldown()
         market_currency_id = _fetch_market_settlement_currency_id(cookies, proxies)
     except SteamMarketCooldownActive:
         raise
-    except Exception:
-        market_currency_id = 0
-    if market_currency_id > 0:
-        balance_raw = 0
-        wallet_country = ""
-        try:
-            balance_raw, wallet_country = _fetch_store_wallet_balance(cookies, proxies)
-        except Exception:
-            pass
-        return _wallet_result(market_currency_id, balance_raw, wallet_country)
-    try:
-        check_steam_market_cooldown()
-        jwt_token, _, _ = get_base_auth_status(cookies_raw)
-        if jwt_token:
-            api_url = (
-                "https://api.steampowered.com/IWalletService/GetWalletDetails/v1"
-                f"?access_token={jwt_token}"
-            )
-            resp = requests.get(api_url, headers=_HEADERS, proxies=proxies, verify=False, timeout=15)
-            if resp.status_code == 200:
-                data = resp.json().get("response", {})
-                balance_raw  = int(data.get("balance", 0))
-                delayed_raw  = int(data.get("delayed_balance", 0))
-                total_raw    = balance_raw + delayed_raw
-                currency_id  = int(data.get("currency", 0))
-                wallet_country = _normalize_country_code(
-                    data.get("country")
-                    or data.get("wallet_country")
-                    or data.get("country_code")
-                )
-                if currency_id > 0:
-                    currency_info = _CURRENCY_MAP.get(currency_id)
-                    if not currency_info:
-                        if currency_id > 0:
-                            unknown_currency_id = currency_id
-                        raise RuntimeError(f"未知 Steam 钱包币种 ID: {currency_id}")
-                    code, symbol = currency_info
-                    display = (
-                        f"{symbol}{total_raw:,}"
-                        if currency_id in _NO_DIVIDE_CURRENCIES
-                        else f"{symbol}{total_raw / 100.0:.2f}"
-                    )
-                    return {
-                        "balance_raw": total_raw,
-                        "balance_display": display,
-                        "currency_code": code,
-                        "currency_symbol": symbol,
-                        "currency_id": currency_id,
-                        "wallet_country": wallet_country,
-                        "country_code": wallet_country,
-                    }
-    except SteamMarketCooldownActive:
-        raise
-    except Exception:
-        pass
-    if unknown_currency_id is not None:
-        raise RuntimeError(f"未知 Steam 钱包币种 ID: {unknown_currency_id}")
-    if market_wallet_missing:
-        raise RuntimeError(
-            "该账号尚未开通 Steam 钱包"
-            f"（地区 {market_wallet_country or '未知'}），无法确认结算币种"
-        )
-    raise RuntimeError("无法获取 Steam 钱包余额，请确认 Cookie 有效且账户已设置钱包")
+    except (requests.RequestException, ValueError, RuntimeError):
+        raise RuntimeError("无法获取 Steam 钱包余额，请确认 Cookie 有效且账户已设置钱包") from None
+    return _wallet_result(market_currency_id, None, _wallet_country(store) or _wallet_country(ssr),
+                          source="orderbook", verified=False, available=None)
+
+
 def extract_appid_from_url(url: str) -> str:
     m = re.search(r'/app/(\d+)', url)
     return m.group(1) if m else ""

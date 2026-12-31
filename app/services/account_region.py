@@ -88,17 +88,16 @@ def refresh_account_region_currency(
                 }
             raise RuntimeError("缺少有效 Steam Cookie，无法确认结算币种")
         expected_steam_id = str(acc.get("steam_id") or "").strip()
-        saved_steam_id = str(get_steam_credentials().get("steam_id") or "").strip()
-        actual_steam_id = steam_id_from_cookie_str(cookies) or saved_steam_id
+        actual_steam_id = steam_id_from_cookie_str(cookies)
+        if expected_steam_id and not actual_steam_id:
+            actual_steam_id = str(get_steam_credentials().get("steam_id") or "").strip()
         if expected_steam_id and actual_steam_id and expected_steam_id != actual_steam_id:
             raise RuntimeError("当前账号与已保存的 Steam Cookie 不一致，请重新验证当前账号或重新登录 Steam")
 
-        from app.gift_engine import get_wallet_balance
+        from app.gift_engine import get_wallet_balance, verified_wallet_currency
 
         wallet = get_wallet_balance(cookies)
-        currency_code = (wallet.get("currency_code") or "").strip().upper()
-        if not currency_code:
-            raise RuntimeError("Steam 未返回钱包结算币种")
+        currency_code = verified_wallet_currency(wallet)
         region_code = _region_from_settlement_currency(
             currency_code,
             wallet.get("country_code") or wallet.get("wallet_country") or "",

@@ -60,16 +60,27 @@ def _check_cookies(cookies_raw: str) -> Optional[dict]:
                 "error": "当前账号与已保存的 Steam Cookie 不一致，请在账号管理中重新验证当前账号，或重新登录 Steam 后再使用赠礼。",
             }
     return None
-def _sync_wallet_info_to_current_account(info: dict) -> None:
-    cur = get_current_account()
-    if not cur:
+
+
+def _load_gift_wallet() -> tuple[str, Optional[str], dict]:
+    account_id = (get_current_account() or {}).get("id")
+    cookies_raw = _get_cookies_raw()
+    err = _check_cookies(cookies_raw)
+    if err:
+        raise RuntimeError(err["error"])
+    info = gift_engine.get_wallet_balance(cookies_raw)
+    if account_id != (get_current_account() or {}).get("id"):
+        raise RuntimeError("当前 Steam 账号已切换，请刷新钱包后重试")
+    return cookies_raw, account_id, info
+
+
+def _sync_wallet_info_to_current_account(info: dict, account_id: Optional[str]) -> None:
+    if not account_id or info.get("currency_verified") is not True:
         return
-    currency_code = (info.get("currency_code") or "").strip().upper()
-    if not currency_code:
-        return
+    currency_code = gift_engine.verified_wallet_currency(info)
     checked_at = time.time()
     update_account(
-        cur["id"],
+        account_id,
         region_code=_region_from_settlement_currency(
             currency_code,
             info.get("country_code") or info.get("wallet_country") or "",
@@ -117,10 +128,11 @@ class GiftBody(BaseModel):
     item_type: str  
 @router.post("/api/gift/send")
 def api_gift_send(body: GiftBody):
-    cookies_raw = _get_cookies_raw()
-    err = _check_cookies(cookies_raw)
-    if err:
-        return err
+    try:
+        cookies_raw, _, wallet = _load_gift_wallet()
+        gift_engine.verified_wallet_currency(wallet)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
     task_id = str(uuid.uuid4())
     _new_task(task_id)
     def _run():
@@ -147,13 +159,9 @@ def api_gift_task(task_id: str):
     return {"ok": True, "task": task}
 @router.get("/api/gift/balance")
 def api_gift_balance():
-    cookies_raw = _get_cookies_raw()
-    err = _check_cookies(cookies_raw)
-    if err:
-        return err
     try:
-        info = gift_engine.get_wallet_balance(cookies_raw)
-        _sync_wallet_info_to_current_account(info)
+        _, account_id, info = _load_gift_wallet()
+        _sync_wallet_info_to_current_account(info, account_id)
         return {"ok": True, **info}
     except Exception as e:
         return {"ok": False, "error": str(e)}

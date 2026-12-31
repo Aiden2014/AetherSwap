@@ -6,6 +6,7 @@
     let selectedEdition = null;
     let pollTimer = null;
     let walletInfo = null;
+    let balanceRequest = 0;
     const $ = id => document.getElementById(id);
     const elFetchFriends = $('btn-gift-fetch-friends');
     const elFriendsLoading = $('gift-friends-loading');
@@ -66,24 +67,38 @@
             elSendInfo.className = 'gift-send-info';
         }
     }
+    function hasKnownBalance(wallet) {
+        return wallet.balance_known === true && Number.isSafeInteger(wallet.balance_raw);
+    }
+    function walletLabel(wallet) {
+        if (!wallet) return '余额未知';
+        if (wallet.wallet_available === false) return '钱包未开通';
+        if (wallet.currency_verified !== true) return '币种未验证';
+        return hasKnownBalance(wallet) ? wallet.balance_display : '余额未知';
+    }
     async function fetchBalance() {
         const elBalance = $('gift-wallet-balance');
         const elBalanceWrap = $('gift-wallet-wrap');
         if (!elBalance || !elBalanceWrap) return;
+        const request = ++balanceRequest;
+        walletInfo = null;
         elBalance.textContent = '获取中...';
         elBalanceWrap.className = 'gift-wallet-wrap gift-wallet-loading';
         try {
             const res = await fetch('/api/gift/balance');
             const data = await res.json();
+            if (request !== balanceRequest) return;
             if (data.ok) {
                 walletInfo = data;
-                elBalance.textContent = data.balance_display;
-                elBalanceWrap.className = 'gift-wallet-wrap gift-wallet-ok';
+                elBalance.textContent = walletLabel(data);
+                elBalanceWrap.className = data.currency_verified && hasKnownBalance(data)
+                    ? 'gift-wallet-wrap gift-wallet-ok' : 'gift-wallet-wrap';
             } else {
                 elBalance.textContent = '获取失败';
                 elBalanceWrap.className = 'gift-wallet-wrap gift-wallet-error';
             }
         } catch (e) {
+            if (request !== balanceRequest) return;
             elBalance.textContent = '网络错误';
             elBalanceWrap.className = 'gift-wallet-wrap gift-wallet-error';
         }
@@ -358,11 +373,17 @@
     }
     elSendBtn && elSendBtn.addEventListener('click', async () => {
         if (!selectedFriend || !selectedEdition) return;
-        if (walletInfo && selectedEdition.price) {
-            const priceStr = selectedEdition.price;
-            const numMatch = priceStr.replace(/,/g, '').match(/([\d.]+)/);
-            if (numMatch) {
-                const priceNum = parseFloat(numMatch[1]);
+        if (walletInfo && (walletInfo.currency_verified !== true || walletInfo.wallet_available === false)) {
+            showToast(walletLabel(walletInfo) + '，请检查 Steam 账号并刷新钱包', 'error');
+            return;
+        }
+        if (walletInfo && hasKnownBalance(walletInfo) && selectedEdition.price) {
+            const priceStr = selectedEdition.price.replace(/￥/g, '¥').trim();
+            const unit = priceStr.replace(/[\d.,\s]/g, '');
+            const sameCurrency = unit === walletInfo.currency_symbol || unit === walletInfo.currency_code;
+            const amount = priceStr.replace(unit, '').trim();
+            if (sameCurrency && /^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?$/.test(amount)) {
+                const priceNum = Number(amount.replace(/,/g, ''));
                 const noDiv = [8, 16, 15].includes(walletInfo.currency_id);
                 const balanceNum = noDiv ? walletInfo.balance_raw : walletInfo.balance_raw / 100.0;
                 if (priceNum > balanceNum) {
@@ -374,7 +395,7 @@
                 }
             }
         }
-        const priceHint = selectedEdition.price ? `\n当前钱包余额：${walletInfo ? walletInfo.balance_display : '未知'}\n商品售价：${selectedEdition.price}` : '';
+        const priceHint = selectedEdition.price ? `\n当前钱包余额：${walletLabel(walletInfo)}\n商品售价：${selectedEdition.price}` : '';
         if (!(await appConfirm(`确认向「${selectedFriend.name}」赠送「${selectedEdition.name}」？${priceHint}\n\n此操作将直接从您的 Steam 钱包扣款，不可撤销！`, { title: "确认赠礼", danger: true, confirmText: "确认赠送" }))) return;
         setHidden(elProgressPanel, false);
         setHidden(elProgressSpinner, false);

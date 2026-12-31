@@ -34,7 +34,10 @@ def test_refresh_account_region_currency_success_marks_account_safe(monkeypatch)
         "update_account",
         lambda account_id, **kwargs: updates.setdefault("payload", kwargs) or {"id": account_id, **kwargs},
     )
-    monkeypatch.setattr(gift_engine, "get_wallet_balance", lambda cookies: {"currency_code": "CNY", "currency_id": 23})
+    monkeypatch.setattr(gift_engine, "get_wallet_balance", lambda cookies: {
+        "currency_code": "CNY", "currency_id": 23, "currency_verified": True,
+        "balance_known": False, "balance_raw": None,
+    })
 
     result = account_region.refresh_account_region_currency("acc1")
 
@@ -61,7 +64,7 @@ def test_refresh_account_region_currency_uses_settlement_currency_as_region_sour
     monkeypatch.setattr(
         gift_engine,
         "get_wallet_balance",
-        lambda cookies: {"currency_code": "CNY", "currency_id": 23, "wallet_country": "IN"},
+        lambda cookies: {"currency_code": "CNY", "currency_id": 23, "wallet_country": "IN", "currency_verified": True},
     )
 
     result = account_region.refresh_account_region_currency("acc1")
@@ -73,7 +76,7 @@ def test_refresh_account_region_currency_uses_settlement_currency_as_region_sour
     assert updates["payload"]["region_check_ok"] is True
 
 
-def test_refresh_account_region_currency_can_fallback_to_wallet_country_for_unknown_currency(monkeypatch):
+def test_wallet_country_is_only_a_display_fallback_for_unknown_currency(monkeypatch):
     from app.services import account_region
     from app import gift_engine
 
@@ -88,15 +91,15 @@ def test_refresh_account_region_currency_can_fallback_to_wallet_country_for_unkn
     monkeypatch.setattr(
         gift_engine,
         "get_wallet_balance",
-        lambda cookies: {"currency_code": "XYZ", "currency_id": 99, "wallet_country": "CN"},
+        lambda cookies: {"currency_code": "XYZ", "currency_id": 99, "wallet_country": "CN", "currency_verified": True},
     )
 
     result = account_region.refresh_account_region_currency("acc1")
 
-    assert result["ok"] is True
-    assert result["currency_code"] == "XYZ"
-    assert result["region_code"] == "CN"
-    assert updates["payload"]["region_check_ok"] is True
+    assert account_region._region_from_settlement_currency("XYZ", "CN") == "CN"
+    assert result["ok"] is False
+    assert updates["payload"]["region_check_ok"] is False
+    assert "currency_code" not in updates["payload"]
 
 
 def test_refresh_account_region_currency_marks_missing_currency_unsafe(monkeypatch):
@@ -269,11 +272,14 @@ def test_get_wallet_balance_fallback_returns_currency_for_zero_balance(monkeypat
 
     monkeypatch.setattr(proxy_manager, "get_proxy_manager", lambda: _ProxyManager())
     monkeypatch.setattr(gift_engine, "get_base_auth_status", lambda cookies: ("jwt-token", "CN", {}))
+    monkeypatch.setattr(gift_engine, "get_market", lambda *args, **kwargs: _Response(payload={"eCurrency": 13}))
     monkeypatch.setattr(gift_engine.requests, "get", lambda *args, **kwargs: _Response("", payload))
 
     wallet = gift_engine.get_wallet_balance("steamLoginSecure=x")
 
     assert wallet["balance_raw"] == 0
+    assert wallet["balance_known"] is True
+    assert wallet["currency_verified"] is True
     assert wallet["currency_code"] == "CNY"
     assert wallet["currency_id"] == 23
 
@@ -336,6 +342,7 @@ def test_gift_balance_syncs_wallet_currency_to_current_account(monkeypatch):
         lambda cookies: {
             "balance_raw": 409,
             "balance_display": "¥4.09",
+            "currency_verified": True,
             "currency_code": "CNY",
             "currency_symbol": "¥",
             "currency_id": 23,
