@@ -25,10 +25,17 @@ function browserTimezoneLabel(timezone = detectBrowserTimezone()) {
     : "UTC offset unavailable";
   return timezone.name ? `${timezone.name} (${offsetLabel})` : offsetLabel;
 }
+const PAYMENT_METHODS = ["alipay", "wechat"];
+const PAYMENT_METHOD_IDS = PAYMENT_METHODS.map(method => `cfg-pay-${method}`);
+
+function selectedPaymentMethods() {
+  return PAYMENT_METHODS.filter(method => el(`cfg-pay-${method}`)?.checked);
+}
+
 function syncPaymentPriority() {
   const priority = el("cfg-pay-priority");
   if (!priority) return;
-  const selected = ["alipay", "wechat"].filter(method => el(`cfg-pay-${method}`)?.checked);
+  const selected = selectedPaymentMethods();
   priority.disabled = selected.length !== 2;
   if (selected.length === 1) priority.value = selected[0];
 }
@@ -39,11 +46,15 @@ function syncDesktopPaymentDuration() {
 }
 
 function paymentMethodsFromForm() {
-  if (!el("cfg-pay-alipay") || !el("cfg-pay-wechat")) return undefined;
-  const selected = ["alipay", "wechat"].filter(method => el(`cfg-pay-${method}`).checked);
+  if (!PAYMENT_METHOD_IDS.every(id => el(id))) return undefined;
+  const selected = selectedPaymentMethods();
   if (!selected.length) throw new Error("请至少选择一种支付方式（支付宝或微信）");
   const preferred = el("cfg-pay-priority")?.value;
   return selected.includes(preferred) ? [preferred, ...selected.filter(method => method !== preferred)] : selected;
+}
+
+function applyUiScale(event) {
+  document.documentElement.style.zoom = event.target.value;
 }
 
 async function loadConfig() {
@@ -68,7 +79,7 @@ async function loadConfig() {
   const gMinVolume = el("cfg-min_volume");
   if (gMinVolume) gMinVolume.value = i.min_volume ?? "";
   const payMethods = b.pay_methods?.length ? b.pay_methods : [(b.pay_method || "alipay").toLowerCase()];
-  ["alipay", "wechat"].forEach(method => {
+  PAYMENT_METHODS.forEach(method => {
     const checkbox = el(`cfg-pay-${method}`);
     if (checkbox) checkbox.checked = payMethods.includes(method);
   });
@@ -207,9 +218,7 @@ async function loadConfig() {
   if (gUiScale) {
     gUiScale.value = sys.ui_scale || "0.7";
     document.documentElement.style.zoom = sys.ui_scale || "0.7";
-    gUiScale.addEventListener("change", (e) => {
-      document.documentElement.style.zoom = e.target.value;
-    });
+    gUiScale.addEventListener("change", applyUiScale);
   }
   const sd = c.steam_deals || {};
   const gSdEnabled = el("cfg-steam-deals-enabled");
@@ -327,12 +336,12 @@ function formToConfig() {
       email_timeout_seconds: el("cfg-email_timeout_seconds") ? parseInt(el("cfg-email_timeout_seconds").value, 10) || undefined : undefined,
     },
     steam_guard: {
-      shared_secret: el("cfg-steam-shared-secret") ? el("cfg-steam-shared-secret").value.trim() || undefined : undefined,
+      shared_secret: el("cfg-steam-shared-secret")?.value.trim(),
     },
     steam_confirm: {
       enabled: !!el("cfg-steam-auto-confirm")?.checked,
-      identity_secret: el("cfg-steam-identity-secret") ? el("cfg-steam-identity-secret").value.trim() || undefined : undefined,
-      device_id: el("cfg-steam-device-id") ? el("cfg-steam-device-id").value.trim() || undefined : undefined,
+      identity_secret: el("cfg-steam-identity-secret")?.value.trim(),
+      device_id: el("cfg-steam-device-id")?.value.trim(),
     },
     system: {
       exchange_rate_refresh_hours: el("cfg-exchange-refresh-hours") ? parseFloat(el("cfg-exchange-refresh-hours").value) || undefined : undefined,
@@ -760,6 +769,8 @@ function _showWizard(startAtBuffStep = false) {
         const gPush = el("cfg-pushplus_token");
         if (gPush) gPush.value = tok;
       }
+      // 引导回填表单不会触发 input/change。
+      if (currentStep === 1 || currentStep === 2) annotatePersistedFields();
       // step 3 (Buff) is handled by its own buttons; step 4 is info-only
       try { updateUXStatus(((await fetchJson(API + "/config")).config || {})); } catch { }
     } catch (e) {
@@ -958,12 +969,12 @@ function bindBuffCookieSave() {
 
 const PERSISTED_FIELD_IDS = [
   "cfg-games", "cfg-platforms", "cfg-sort_by", "cfg-min_price", "cfg-max_price", "cfg-min_volume",
-  "cfg-buff-game", "cfg-price_tolerance", "cfg-pay-priority",
+  "cfg-buff-game", "cfg-price_tolerance", ...PAYMENT_METHOD_IDS, "cfg-pay-priority",
   "cfg-target_balance", "cfg-max_discount", "cfg-huge_profit_offset", "cfg-iflow_top_n",
   "cfg-sell_ratio", "cfg-retry_interval_seconds", "cfg-exclude_keywords",
   "cfg-verbose-debug", "cfg-steam-listings-debug", "cfg-sell_strategy",
   "cfg-sell_price_offset", "cfg-sell_price_wall_volume", "cfg-sell_price_max_ignore_volume",
-  "cfg-sell_trend_days", "cfg-max-listings-per_item", "cfg-listing_delay_seconds", "cfg-resell_ratio",
+  "cfg-sell_trend_days", "cfg-max_listings_per_item", "cfg-listing_delay_seconds", "cfg-resell_ratio",
   "cfg-safe_purchase_hard_qty_cap", "cfg-safe_purchase_liquidity_ratio",
   "cfg-safe_purchase_low_price_threshold", "cfg-safe_purchase_low_price_penalty",
   "cfg-safe_purchase_low_price_hard_cap", "cfg-sell_pressure_orders_n", "cfg-sell_pressure_threshold",
@@ -986,6 +997,10 @@ const PERSISTED_FIELD_IDS = [
 
 function describeFieldStatus(node) {
   const id = node.id || "";
+  if (PAYMENT_METHOD_IDS.includes(id)) {
+    const count = selectedPaymentMethods().length;
+    return count ? [`已选 ${count} 种`, "is-filled"] : ["未选择", "is-empty"];
+  }
   if (node.type === "checkbox") {
     return node.checked ? ["已开启", "is-filled"] : ["未开启", "is-off"];
   }
@@ -1011,31 +1026,16 @@ function annotatePersistedFields() {
       const label = field.querySelector("label");
       (label || field).appendChild(badge);
     }
-    const [text, cls] = describeFieldStatus(node);
-    badge.textContent = text;
-    badge.className = "field-status " + cls;
+    const refreshBadge = () => {
+      const [text, cls] = describeFieldStatus(node);
+      badge.textContent = text;
+      badge.className = "field-status " + cls;
+    };
+    refreshBadge();
     if (node.dataset.fieldStatusBound !== "1") {
       node.dataset.fieldStatusBound = "1";
-      node.addEventListener("input", annotatePersistedFields);
-      node.addEventListener("change", annotatePersistedFields);
-    }
-  }
-
-  // 支付方式：多选组按已勾选数量显示
-  const payAlipay = el("cfg-pay-alipay");
-  if (payAlipay) {
-    const field = payAlipay.closest(".field");
-    if (field) {
-      let badge = field.querySelector(".field-status");
-      if (!badge) {
-        badge = document.createElement("span");
-        badge.className = "field-status";
-        const label = field.querySelector("label");
-        (label || field).appendChild(badge);
-      }
-      const count = ["cfg-pay-alipay", "cfg-pay-wechat"].filter((pid) => el(pid) && el(pid).checked).length;
-      badge.textContent = count ? `已选 ${count} 种` : "未选择";
-      badge.className = "field-status " + (count ? "is-filled" : "is-empty");
+      node.addEventListener("input", refreshBadge);
+      node.addEventListener("change", refreshBadge);
     }
   }
 }

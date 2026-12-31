@@ -1,3 +1,4 @@
+import re
 import sys
 from pathlib import Path
 
@@ -47,8 +48,9 @@ def test_versioned_settings_assets_and_uncached_api_fetches():
         encoding="utf-8"
     )
 
-    assert '<script src="/js/settings.js?v=2"></script>' in index_html
-    assert '<script src="/js/main.js?v=4"></script>' in index_html
+    for asset, minimum_version in (("settings", 8), ("main", 9), ("gift", 1)):
+        match = re.search(rf'<script src="/js/{asset}\.js\?v=(\d+)"></script>', index_html)
+        assert match and int(match[1]) >= minimum_version, asset
     assert 'cache: opts.cache ?? "no-store"' in utils_js
     save_start = settings_js.index("async function saveConfigFromForm()")
     save_end = settings_js.index("async function startPipeline()", save_start)
