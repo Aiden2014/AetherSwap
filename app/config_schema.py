@@ -1,4 +1,5 @@
 import copy
+import math
 from typing import Any, Optional
 DEFAULTS = {
     "iflow": {
@@ -39,6 +40,7 @@ DEFAULTS = {
     "pipeline": {
         "target_balance": 100,
         "max_discount": 0.9,
+        "precheck_max_discount": None,  # None keeps the legacy shared limit.
         "huge_profit_offset": 0.05,
         "iflow_top_n": 50,
         "exclude_keywords": ["印花"],
@@ -176,6 +178,11 @@ def notification_duration_seconds(value: Any) -> int:
         return 30
 
 
+def get_precheck_max_discount(pipeline: dict) -> Optional[float]:
+    value = pipeline.get("precheck_max_discount")
+    return pipeline.get("max_discount") if value is None else value
+
+
 def _validate_ranges(cfg: dict) -> dict:
     # 简单校验一下，防止用户乱填配置搞崩程序
     import warnings
@@ -191,11 +198,21 @@ def _validate_ranges(cfg: dict) -> dict:
     notify["desktop_payment_duration_seconds"] = notification_duration_seconds(
         notify.get("desktop_payment_duration_seconds", 30))
 
-    if isinstance(pipe.get("max_discount"), (int, float)):
-        v = pipe["max_discount"]
-        if not (0 < v <= 1):
-            warnings.warn(f"[config] pipeline.max_discount={v} 超出范围(0,1]，已修正为 {min(max(v, 0.001), 1.0):.4g}")
-            pipe["max_discount"] = min(max(v, 0.001), 1.0)
+    if pipe.get("precheck_max_discount") is not None:
+        try:
+            value = pipe["precheck_max_discount"]
+            if isinstance(value, bool) or not math.isfinite(float(value)):
+                raise ValueError("invalid discount")
+            pipe["precheck_max_discount"] = float(value)
+        except (TypeError, ValueError, OverflowError):
+            warnings.warn("[config] pipeline.precheck_max_discount 无效，沿用下单最高折扣")
+            pipe["precheck_max_discount"] = None
+    for key in ("max_discount", "precheck_max_discount"):
+        if isinstance(pipe.get(key), (int, float)):
+            v = pipe[key]
+            if not (0 < v <= 1):
+                warnings.warn(f"[config] pipeline.{key}={v} 超出范围(0,1]，已修正为 {min(max(v, 0.001), 1.0):.4g}")
+                pipe[key] = min(max(v, 0.001), 1.0)
 
     if isinstance(stab.get("cv_threshold"), (int, float)):
         v = stab["cv_threshold"]

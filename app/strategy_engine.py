@@ -89,8 +89,11 @@ BUILTIN_MODULES: Dict[str, Dict[str, Any]] = {
         "name": "最高折扣",
         "category": "guard",
         "strategy_types": ["buy"],
-        "description": "要求 (Buff 价格 / Steam 参考价) × 1.15 低于阈值。",
-        "params_schema": {"max_discount": {"type": "number", "min": 0.001, "max": 1, "default": 0.9, "label": "最高折扣"}},
+        "description": "SteamDT 候选价先按预检上限筛选；Buff 实时卖单按下单上限复检。两阶段均计算 (买入价 / Steam 参考价) × 1.15，低于对应上限才通过。",
+        "params_schema": {
+            "precheck_max_discount": {"type": "number", "min": 0.001, "max": 1, "default": 0.9, "label": "SteamDT 预检最高折扣"},
+            "max_discount": {"type": "number", "min": 0.001, "max": 1, "default": 0.9, "label": "Buff 下单最高折扣"},
+        },
     },
     "guard.sell_pressure": {
         "id": "guard.sell_pressure",
@@ -501,7 +504,8 @@ MODULE_DATA_OUTPUTS: Dict[str, Dict[str, str]] = {
     },
     "guard.max_discount": {
         "estimated_ratio": "Computed discount ratio.",
-        "limit": "Configured max discount threshold.",
+        "limit": "Configured Buff purchase discount threshold.",
+        "precheck_limit": "Configured SteamDT candidate discount threshold.",
     },
     "guard.sell_pressure": {
         "sell_pressure": "Computed sell pressure.",
@@ -559,7 +563,7 @@ MODULE_SAMPLE_OUTPUTS: Dict[str, Dict[str, Any]] = {
     "guard.volatility_cv": {"cv": 0.032, "limit": 0.05},
     "guard.trend_quality": {"r_squared": 0.72, "slope": 0.001, "status": "STABLE"},
     "guard.price_position": {"price_percentile": 0.48, "ma7": 12.6, "ma30": 12.2},
-    "guard.max_discount": {"estimated_ratio": 0.85, "limit": 0.9},
+    "guard.max_discount": {"estimated_ratio": 0.85, "limit": 0.9, "precheck_limit": 0.9},
     "guard.sell_pressure": {"sell_pressure": 1.1, "limit": 2.0},
     "guard.purchase_hard_cap": {"hard_cap": 50},
     "guard.purchase_liquidity_cap": {"liquidity_cap": 5},
@@ -1289,7 +1293,10 @@ def _current_param_values(config: dict) -> Dict[str, Dict[str, Any]]:
     return {
         "buy.steamdt_top_n": {"iflow_top_n": pipe.get("iflow_top_n")},
         "buy.exclude_keywords": {"exclude_keywords": pipe.get("exclude_keywords")},
-        "guard.max_discount": {"max_discount": pipe.get("max_discount")},
+        "guard.max_discount": {
+            "precheck_max_discount": pipe.get("precheck_max_discount"),
+            "max_discount": pipe.get("max_discount"),
+        },
         "guard.sell_pressure": {
             "sell_pressure_orders_n": pipe.get("sell_pressure_orders_n"),
             "sell_pressure_threshold": pipe.get("sell_pressure_threshold"),
@@ -1375,6 +1382,11 @@ def _hydrate_strategy_params(strategy: dict, config: dict) -> dict:
             val = params.get(key)
             if val is None:
                 val = (current.get(module_id) or {}).get(key)
+            if val is None and module_id == "guard.max_discount" and key == "precheck_max_discount":
+                # Existing strategies used max_discount for both stages.
+                val = params.get("max_discount")
+                if val is None:
+                    val = (current.get(module_id) or {}).get("max_discount")
             if val is None:
                 val = meta.get("default") if isinstance(meta, dict) else None
             if val is not None:
@@ -1456,8 +1468,11 @@ def apply_strategy_to_config(config: dict, strategy_type: str, strategy_override
             params = _step_params(strategy, "guard.max_discount")
             if "max_discount" in params:
                 pipe["max_discount"] = float(params.get("max_discount"))
+            if "precheck_max_discount" in params:
+                pipe["precheck_max_discount"] = float(params.get("precheck_max_discount"))
         else:
             pipe["max_discount"] = None
+            pipe["precheck_max_discount"] = None
         if "guard.sell_pressure" in enabled_ids:
             params = _step_params(strategy, "guard.sell_pressure")
             if "sell_pressure_orders_n" in params:

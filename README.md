@@ -398,12 +398,16 @@ SteamDT 行情接口 → 折扣筛选 → 稳定性分析(CV/R²) → 防呆校�
 | `stability.cv_threshold` | `0.05` | 波动率上限，调高可买入更多品类（风险同步上升） |
 | `stability.r2_threshold` | `0.7` | 趋势拟合度下限，调低可接受更多震荡走势品 |
 | `pipeline.max_daily_buy` | - | 每日最大购买金额上限，用于资金风控 |
+| `pipeline.precheck_max_discount` | 沿用下单上限 | SteamDT 候选价的预检折扣上限，可在【策略中心 → 最高折扣】单独设置，如 `0.9` |
+| `pipeline.max_discount` | `0.9` | Buff 实时卖单的下单折扣上限，如 `0.75`；锁单前刷新卖单也会复检 |
 | `strategies.active_buy_strategy_id` | `system.buy.default` | 当前启用的购入策略 ID |
 | `strategies.active_sell_strategy_id` | 自动兼容旧配置 | 当前启用的出售策略 ID |
 | `pipeline.sell_strategy` | `4` | 旧版出售策略兼容字段；新版本建议在【策略中心】切换出售策略 |
 | `proxy_pool` | - | 自定义代理列表，留空则使用内置 Webshare 自动轮换 |
 
 > **保守策略提示**：默认策略极度保守（宁少赚不亏本）。若想提高买入频率，建议复制系统购入策略后，在【策略中心】调整历史稳定性、最高折扣、卖压保护等模块参数，并先模拟运行。
+
+例如将“SteamDT 预检最高折扣”设为 `0.9`、“Buff 下单最高折扣”设为 `0.75`：候选阶段按 SteamDT 提供的买入价预检，实际购买前按 Buff 实时最低价复检，两阶段均使用 `(买入价 / Steam 参考售价) × 1.15`，必须低于各自上限。预检通过但实时比例达到 `0.75` 的物品会跳过。此比例包含手续费估算，最终到账折扣仍取决于实际卖出价格。
 
 ### 📩 付款自动确认与邮箱备用确认
 

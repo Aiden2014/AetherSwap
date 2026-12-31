@@ -1,4 +1,6 @@
 import time
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -156,6 +158,70 @@ def test_realtime_buff_check_runs_only_after_other_candidate_guards(monkeypatch)
     assert failed == {1}
     assert buff_calls == [2]
     assert isinstance(selected["_buff_sell_orders_fetched_at"], float)
+
+
+@pytest.mark.parametrize("history_enabled", [False, True])
+@pytest.mark.parametrize("feed_price,live_price,accepted,reads_buff", [
+    (80.0, 74.0, True, True),
+    (80.0, 75.0, False, True),
+    (80.0, 76.0, False, True),
+    (91.0, 74.0, False, False),
+])
+def test_candidate_and_live_buff_discount_limits_are_independent(
+    monkeypatch, history_enabled, feed_price, live_price, accepted, reads_buff,
+):
+    config = _config()
+    config["pipeline"].update(precheck_max_discount=0.9, max_discount=0.75)
+    config["stability"] = {"request_interval_seconds": 0, "request_failure_delay_seconds": -1}
+    enabled = ["buy.steam_sell_depth", "buy.buff_realtime_price", "guard.max_discount"]
+    if history_enabled:
+        enabled.extend(["guard.history_data_window", "guard.price_position"])
+    config["_strategy_runtime"]["buy"]["enabled_modules"] = enabled
+    item = {"name": "Test Item", "goods_id": 123, "min_price": feed_price}
+    orders = Mock(return_value=[{"id": "live-order", "price": str(live_price)}])
+    buff = SimpleNamespace(get_sell_orders=orders)
+    steam = SimpleNamespace(fetch_history=Mock(return_value={"history": [["test", 115, 20]]}))
+    analyzer = SimpleNamespace(analyze=Mock(return_value={"valid": True, "is_stable": True}))
+    monkeypatch.setattr(steps, "set_status", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(steps, "jittered_sleep", lambda *_args: None)
+    monkeypatch.setattr(steps, "steam_market_cooldown_remaining", lambda: 0)
+    monkeypatch.setattr(steps, "_fetch_steam_sell_data", lambda *_args, **_kwargs: (
+        {"smart_price": 115.0, "sell_orders": [(115.0, 10)]}, None,
+    ))
+    monkeypatch.setattr(steps, "_adjust_ref_price_for_daily_high", lambda _name, price, *_args, **_kwargs: price)
+
+    selected, failed = steps.pick_stable_item(
+        [item], config, steam, analyzer,
+        is_stop_requested=lambda: False, buff_client=buff,
+    )
+
+    assert (selected is item) is accepted
+    assert failed == (set() if accepted else {123})
+    assert orders.call_count == int(reads_buff)
+    if history_enabled and reads_buff:
+        # Widening candidate selection must not count an 80% estimate as
+        # unusually profitable relative to a 75% purchase requirement.
+        assert analyzer.analyze.call_args.kwargs["price_percentile_ceil"] == 0.8
+
+
+@pytest.mark.parametrize("live_price,should_lock", [(74.0, True), (75.0, False), (76.0, False)])
+def test_checkout_uses_purchase_discount_limit_not_candidate_limit(monkeypatch, live_price, should_lock):
+    config = _config()
+    config["pipeline"].update(precheck_max_discount=0.9, max_discount=0.75)
+    config["_strategy_runtime"]["buy"]["enabled_modules"] = ["buy.steam_sell_depth", "guard.max_discount"]
+    item = _item([{"id": "live-order", "price": str(live_price)}])
+    item.update(min_price=80.0, _buff_lowest_price=live_price)
+    item["_steam_sell_data"] = {"smart_price": 115.0, "sell_orders": [(115.0, 10)]}
+    lock = Mock(return_value={"success": False, "created": False, "code": "FAIL"})
+    buff = SimpleNamespace(_pay_method="alipay", lock_and_get_pay_url=lock)
+    monkeypatch.setattr(steps, "_adjust_ref_price_for_daily_high", lambda _name, price, *_args, **_kwargs: price)
+    kwargs, _, _ = _checkout_args()
+
+    result = steps.lock_and_confirm_payment(buff, item, config, **kwargs)
+
+    assert lock.call_count == int(should_lock)
+    if not should_lock:
+        assert result is steps.SKIP_VERIFICATION_FAILED
 
 
 def test_closed_time_window_blocks_checkout_post_after_validation():
@@ -1773,6 +1839,7 @@ def test_fallback_refresh_preserves_guard_outcomes(monkeypatch, guard):
         config["buff"]["price_tolerance"] = 100
     if guard == "discount":
         config["_strategy_runtime"]["buy"]["enabled_modules"] = ["buy.steam_sell_depth", "guard.max_discount"]
+        config["pipeline"]["precheck_max_discount"] = 0.9
         config["pipeline"]["max_discount"] = 0.59
         item["_steam_sell_data"] = {"smart_price": 20.0, "sell_orders": [(20.0, 10)]}
         monkeypatch.setattr(steps, "_adjust_ref_price_for_daily_high", lambda name, price, *args, **kwargs: price)

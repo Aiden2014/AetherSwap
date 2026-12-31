@@ -426,12 +426,40 @@ def test_system_strategy_params_can_be_saved_to_config(monkeypatch):
     for step in strategy["steps"]:
         if step["module_id"] == "guard.target_balance":
             step["params"] = {"target_balance": 233}
+        if step["module_id"] == "guard.max_discount":
+            step["params"] = {"precheck_max_discount": 0.9, "max_discount": 0.75}
 
     saved = se.save_strategy(strategy)
 
     assert saved["id"] == "system.buy.default"
     assert saved["origin"] == "system"
     assert state["pipeline"]["target_balance"] == 233
+    assert state["pipeline"]["precheck_max_discount"] == 0.9
+    assert state["pipeline"]["max_discount"] == 0.75
+
+
+def test_legacy_discount_limit_still_applies_to_both_stages():
+    strategy = se.get_strategy("system.buy.default")
+    for step in strategy["steps"]:
+        if step["module_id"] == "guard.max_discount":
+            step["params"] = {"max_discount": 0.7}
+    cfg = se.apply_strategy_to_config({"pipeline": {"max_discount": 0.9}}, "buy", strategy)
+
+    assert cfg["pipeline"]["max_discount"] == 0.7
+    assert cfg["pipeline"]["precheck_max_discount"] == 0.7
+
+
+def test_disabling_discount_module_clears_both_limits():
+    strategy = se.get_strategy("system.buy.default")
+    for step in strategy["steps"]:
+        if step["module_id"] == "guard.max_discount":
+            step["enabled"] = False
+    cfg = se.apply_strategy_to_config({
+        "pipeline": {"max_discount": 0.75, "precheck_max_discount": 0.9},
+    }, "buy", strategy)
+
+    assert cfg["pipeline"]["max_discount"] is None
+    assert cfg["pipeline"]["precheck_max_discount"] is None
 
 
 def test_system_strategy_params_can_restore_schema_defaults(monkeypatch):

@@ -10,7 +10,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.config_loader import get_buff_credentials, load_app_config_validated
-from app.config_schema import DEFAULTS, _validate_ranges, merge, validate_and_fill
+from app.config_schema import DEFAULTS, _validate_ranges, get_precheck_max_discount, merge, validate_and_fill
 from app.pipeline_context import PipelineContext
 from app.pipeline_steps import (
     TARGET_REACHED,
@@ -365,12 +365,13 @@ def _run_pipeline(config: dict) -> None:
 
     ctx.log("买入阶段启动", "info")
     max_discount = pipeline_cfg.get("max_discount")
+    precheck_max_discount = get_precheck_max_discount(pipeline_cfg)
     sort_by = (cfg.get("steamdt") or cfg.get("iflow") or {}).get("sort_by", "sell")
     sort_labels = {"sell": "最优寄售", "buy": "最优求购"}
     sort_desc = sort_labels.get(sort_by, sort_by)
     retry_interval = int(pipeline_cfg.get("retry_interval_seconds", DEFAULT_RETRY_INTERVAL_SECONDS))
     ctx.log(
-        f"配置: 目标余额={target}, 排除关键词={exclude}, 最高折扣={max_discount}, "
+        f"配置: 目标余额={target}, 排除关键词={exclude}, SteamDT预检最高折扣={precheck_max_discount}, Buff下单最高折扣={max_discount}, "
         f"排序={sort_desc}({sort_by}), 无符合时{retry_interval}秒后重试",
         "info",
     )

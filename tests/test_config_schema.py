@@ -2,9 +2,11 @@ import sys
 import warnings
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.config_schema import DEFAULTS, _validate_ranges, merge, validate_and_fill
+from app.config_schema import DEFAULTS, _validate_ranges, get_precheck_max_discount, merge, validate_and_fill
 
 
 # ── merge() 深度合并测试 ──────────────────────────────────────────────────
@@ -66,6 +68,27 @@ def test_range_max_discount超出被限制():
         result = _validate_ranges(cfg)
     assert result["pipeline"]["max_discount"] <= 1.0
     assert any("max_discount" in str(w.message) for w in caught)
+
+
+@pytest.mark.parametrize("precheck,expected", [(None, 0.75), ("0.9", 0.9), (0.8, 0.8)])
+def test_precheck_discount_is_optional_and_independent(precheck, expected):
+    cfg = _validate_ranges(validate_and_fill({
+        "pipeline": {"max_discount": 0.75, "precheck_max_discount": precheck},
+    }))
+
+    assert get_precheck_max_discount(cfg["pipeline"]) == expected
+    assert cfg["pipeline"]["max_discount"] == 0.75
+
+
+@pytest.mark.parametrize("value,expected", [
+    (-1, 0.001), (2, 1.0), ("invalid", None), (float("nan"), None), (True, None),
+])
+def test_precheck_discount_validation(value, expected):
+    cfg = validate_and_fill({"pipeline": {"precheck_max_discount": value}})
+    with pytest.warns(UserWarning, match="precheck_max_discount"):
+        cfg = _validate_ranges(cfg)
+
+    assert cfg["pipeline"]["precheck_max_discount"] == expected
 
 
 def test_range_cv_threshold为零被限制():

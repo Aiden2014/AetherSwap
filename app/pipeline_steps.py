@@ -9,6 +9,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from app.config_schema import get_precheck_max_discount
 from app.inventory_holdings import is_holding
 from app.services.iflow_client import fetch_iflow_rows as _fetch_iflow_rows
 from app.state import get_purchases, get_status, set_status, PAYMENT_POLL_TIMEOUT_SECONDS
@@ -599,23 +600,24 @@ def _check_max_discount_precheck(
     plan_price,
     max_discount,
     log_fn,
+    stage="SteamDT 预检",
 ) -> bool:
     # 检查买入价占Steam参考价的比例是否低于max_discount，超了就不够利润
     if max_discount is not None:
         max_discount_float = float(max_discount)
         if smart_price is None or smart_price <= 0:
             if log_fn:
-                log_fn("[稳定性]   → 预检未通过: Steam 卖单已返回，但智能参考价为空或无效", "warn")
+                log_fn(f"[{stage}]   → 折扣检查未通过: Steam 卖单已返回，但智能参考价为空或无效", "warn")
             return False
         if est_ratio is None or est_ratio <= 0:
             if log_fn:
                 plan_str = f"{plan_price:.2f}" if isinstance(plan_price, (int, float)) else "无效"
                 ref_str = f"{ref_price_est:.2f}" if isinstance(ref_price_est, (int, float)) else "无效"
-                log_fn(f"[稳定性]   → 预检未通过: 无法计算预估比例 (Buff最低价={plan_str}, Steam参考价={ref_str})", "warn")
+                log_fn(f"[{stage}]   → 折扣检查未通过: 无法计算预估比例 (买入价={plan_str}, Steam参考价={ref_str})", "warn")
             return False
         if est_ratio >= max_discount_float:
             if log_fn:
-                log_fn(f"[稳定性]   → 预检未通过: (Buff最低价/Steam参考价)×1.15={est_ratio:.4f} 需<{max_discount_float} (Steam参考价={ref_price_est:.2f})", "warn")
+                log_fn(f"[{stage}]   → 折扣检查未通过: (买入价/Steam参考价)×1.15={est_ratio:.4f} 需<{max_discount_float} (Steam参考价={ref_price_est:.2f})", "warn")
             return False
     return True
 
@@ -659,6 +661,7 @@ def _passes_final_buff_precheck(
             realtime_price,
             max_discount,
             log_fn,
+            stage="Buff 实时复检",
         ):
             return False
     return True
@@ -705,6 +708,7 @@ def _build_buy_strategy_outputs(
         outputs["guard.max_discount"] = {
             "estimated_ratio": est_ratio,
             "limit": (pipeline_cfg or {}).get("max_discount"),
+            "precheck_limit": get_precheck_max_discount(pipeline_cfg or {}),
         }
     return outputs
 
@@ -782,7 +786,7 @@ def pick_stable_item(
     buff_client: Optional[Any] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Set[int]]:
     # 遍历候选饰品，返回第一个通过所有检测的
-    # 检测顺序: Buff价格预检 → Steam卖单 → 卖压 → 最高折扣 → 历史稳定性
+    # 检测顺序: Steam卖单 → 卖压 → SteamDT折扣预检 → 历史稳定性 → Buff实时折扣复检
     stability_cfg = config.get("stability", {})
     stability_days = int(stability_cfg.get("days", 30))
     cv_threshold = float(stability_cfg.get("cv_threshold", 0.05))
@@ -829,7 +833,9 @@ def pick_stable_item(
         verbose_detail = bool(pipeline_cfg.get("verbose_debug", False))
         if item_log and verbose_detail:
             item_log(f"[稳定性] 开始预检 ({i+1}/{n}) Buff参考价={item.get('min_price')} 比例={item.get('ratio')}", "debug")
-        max_discount = pipeline_cfg.get("max_discount") if is_strategy_module_enabled(config, "buy", "guard.max_discount") else None
+        discount_enabled = is_strategy_module_enabled(config, "buy", "guard.max_discount")
+        max_discount = get_precheck_max_discount(pipeline_cfg) if discount_enabled else None
+        buy_max_discount = pipeline_cfg.get("max_discount") if discount_enabled else None
         sell_pressure_threshold = _parse_threshold(pipeline_cfg.get("sell_pressure_threshold")) if is_strategy_module_enabled(config, "buy", "guard.sell_pressure") else None
         steam_depth_enabled = is_strategy_module_enabled(config, "buy", "buy.steam_sell_depth")
         need_steam = (
@@ -929,7 +935,7 @@ def pick_stable_item(
                 buff_client,
                 smart_price,
                 ref_price_est,
-                max_discount,
+                buy_max_discount,
                 item_log,
             ):
                 if gid:
@@ -972,8 +978,8 @@ def pick_stable_item(
 
         # 利润特别大时适当放宽价格分位限制
         dyn_price_percentile_ceil = float(stability_cfg.get("price_percentile_ceil", 0.8)) if price_position_enabled else 999.0
-        if est_ratio is not None and est_ratio > 0 and max_discount is not None:
-            max_discount_float = float(max_discount)
+        if est_ratio is not None and est_ratio > 0 and buy_max_discount is not None:
+            max_discount_float = float(buy_max_discount)
             huge_offset = float(pipeline_cfg.get("huge_profit_offset", 0.05))
             huge_ratio = max_discount_float - huge_offset
             high_ratio = max_discount_float - (huge_offset / 2.0)
@@ -1045,7 +1051,7 @@ def pick_stable_item(
             buff_client,
             smart_price,
             ref_price_est,
-            max_discount,
+            buy_max_discount,
             item_log,
         ):
             if gid:
