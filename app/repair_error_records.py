@@ -3,27 +3,11 @@ import re
 import sys
 import time
 import unicodedata
-import urllib.parse
 from collections import defaultdict
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-import requests
-from bs4 import BeautifulSoup
-from app.steam_listings import _currency_code_from_price_text, _history_account_currency
-try:
-    import urllib3
-    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-except Exception:
-    pass
 CREDENTIALS_FILE = ROOT / "config" / "credentials.json"
-MYHISTORY_RENDER_URL = "https://steamcommunity.com/market/myhistory/render/"
-HISTORY_PAGE_SIZE = 500
-HISTORY_MAX_PAGES = 40
-HOVER_PATTERN = re.compile(
-    r"CreateItemHoverFromContainer\s*\(\s*g_rgAssets\s*,\s*'(history_row_\d+_\d+)_name'\s*,\s*(\d+)\s*,\s*'(\d+)'\s*,\s*'(\d+)'"
-)
-TIMEOUT = 25
 def _cookies_to_dict(cookies) -> dict:
     if isinstance(cookies, dict):
         return dict(cookies)
@@ -34,127 +18,11 @@ def _cookies_to_dict(cookies) -> dict:
             k, _, v = s.partition("=")
             out[k.strip()] = v.strip()
     return out
-def _load_rate_map() -> dict:
-    try:
-        fx_file = ROOT / "config" / "exchange_rate.json"
-        if fx_file.exists():
-            with open(fx_file, "r", encoding="utf-8") as f:
-                fx = json.load(f)
-            if isinstance(fx, dict) and isinstance(fx.get("rates"), dict):
-                return {k: float(v) for k, v in fx["rates"].items() if isinstance(v, (int, float))}
-    except Exception:
-        pass
-    return {}
-def _parse_sold_history_page(data: dict, rate_map: dict, account_currency: str = None) -> tuple:
-    row_to_assetid = {}
-    for m in HOVER_PATTERN.finditer(data.get("hovers") or ""):
-        row_to_assetid[m.group(1)] = str(m.group(4))
-    sold = {}
-    sold_names = {}
-    html = data.get("results_html") or ""
-    soup = BeautifulSoup(html, "html.parser")
-    row_count = 0
-    for row in soup.find_all("div", class_="market_listing_row"):
-        row_id = row.get("id") or ""
-        if not row_id.startswith("history_row_"):
-            continue
-        row_count += 1
-        assetid = row_to_assetid.get(row_id)
-        if not assetid:
-            fallback = re.search(r"assetid[\"']?\s*[:=]\s*[\"']?(\d+)[\"']?", str(row), re.I)
-            if fallback:
-                assetid = str(fallback.group(1))
-            else:
-                link = row.find("a", href=re.compile(r"assetid=\d+"))
-                if link and link.get("href"):
-                    ma = re.search(r"assetid=(\d+)", link["href"])
-                    if ma:
-                        assetid = str(ma.group(1))
-            if not assetid:
-                continue
-        else:
-            assetid = str(assetid)
-        status_div = row.find("div", class_="market_listing_listed_date_combined")
-        status_text = (status_div.get_text(strip=True) or "") if status_div else ""
-        if not any(s in status_text for s in ("Sold", "已售出", "出售")):
-            continue
-        name = ""
-        name_el = row.find("span", class_="market_listing_item_name") or row.find("a", class_="market_listing_item_name_link")
-        if name_el:
-            name = (name_el.get_text(strip=True) or "").strip()
-        if not name:
-            link = row.find("a", href=re.compile(r"listings/730/"))
-            if link and link.get("href"):
-                m = re.search(r"listings/730/(.+)$", link["href"])
-                if m:
-                    name = urllib.parse.unquote(m.group(1)).strip() or "(未知)"
-        if not name:
-            name = "(未知)"
-        price_el = row.find("span", class_="market_listing_price")
-        if not price_el:
-            continue
-        raw_text = price_el.get_text() or ""
-        cur_code = _currency_code_from_price_text(raw_text, account_currency)
-        if not cur_code:
-            continue
-        text = raw_text.replace(",", ".")
-        m = re.search(r"[\d.]+", text)
-        if m:
-            try:
-                raw = float(m.group(0))
-                cny_raw = raw
-                if cur_code != "CNY":
-                    rate = rate_map.get(cur_code)
-                    if not rate or rate <= 0:
-                        continue
-                    cny_raw = raw * rate
-                sale_price = round(cny_raw * 1.15, 2)
-                sold[assetid] = sale_price
-                sold_names[assetid] = name
-            except (ValueError, TypeError):
-                pass
-    return sold, sold_names, row_count
-def _history_total_count(data: dict):
-    for key in ("total_count", "totalCount", "total"):
-        try:
-            value = int(data.get(key))
-            if value >= 0:
-                return value
-        except Exception:
-            pass
-    return None
 def _fetch_sold_with_names(cookies: dict) -> tuple:
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "X-Requested-With": "XMLHttpRequest",
-    }
-    sold = {}
-    sold_names = {}
-    rate_map = _load_rate_map()
-    account_currency = _history_account_currency(cookies)
-    start = 0
-    total_count = None
-    for _ in range(HISTORY_MAX_PAGES):
-        params = {"query": "", "start": start, "count": HISTORY_PAGE_SIZE, "contextid": 2, "appid": 730}
-        r = requests.get(MYHISTORY_RENDER_URL, params=params, headers=headers, cookies=cookies, verify=False, timeout=TIMEOUT)
-        if r.status_code != 200:
-            raise RuntimeError(f"HTTP {r.status_code}")
-        data = r.json() if r.text else {}
-        if not data.get("success"):
-            raise RuntimeError(data.get("message", "请求失败"))
-        if total_count is None:
-            total_count = _history_total_count(data)
-        page_sold, page_names, row_count = _parse_sold_history_page(data, rate_map, account_currency)
-        sold.update(page_sold)
-        sold_names.update(page_names)
-        if row_count <= 0:
-            break
-        start += HISTORY_PAGE_SIZE
-        if total_count is not None and start >= total_count:
-            break
-        if total_count is None and row_count < HISTORY_PAGE_SIZE:
-            break
+    from app.steam_listings import fetch_my_history_sales
+    ok, sold, sold_names, err = fetch_my_history_sales(cookies)
+    if not ok:
+        raise RuntimeError(err or "拉取市场历史失败")
     return sold, sold_names
 def _norm_name(s: str) -> str:
     s = (s or "").strip()

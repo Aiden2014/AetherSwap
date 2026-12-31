@@ -3,7 +3,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from config import get_steam
-from steam.inventory import CS2_APP_ID, fetch_cs2_inventory
+from steam.inventory import CS2_APP_ID, SteamInventoryError, fetch_cs2_inventory
 from steam.session import create_market_session
 def _safe_iso(ts: float) -> Optional[str]:
     if not ts:
@@ -43,7 +43,12 @@ def scan_cs2_inventory() -> Tuple[bool, List[Dict[str, Any]], str]:
     if not steam_id or not cookies:
         return False, [], "未配置 Steam steam_id 或 cookies"
     session = create_market_session(cookies, steam_id)
-    data = fetch_cs2_inventory(session, steam_id)
+    try:
+        data = fetch_cs2_inventory(session, steam_id)
+    except SteamInventoryError as exc:
+        return False, [], str(exc)
+    except Exception as exc:
+        return False, [], f"获取 CS2 库存异常: {type(exc).__name__}"
     if not data:
         return False, [], "获取 CS2 库存失败"
     if isinstance(data, dict) and data.get("auth_expired"):
