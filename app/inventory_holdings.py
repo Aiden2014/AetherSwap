@@ -3,6 +3,19 @@ import math
 import time
 from decimal import Decimal, InvalidOperation
 
+SOLD_PENDING_PRICE = "sold_pending_price"
+
+
+def is_holding(purchase: dict) -> bool:
+    """A confirmed sale leaves holdings even if its proceeds are still unknown."""
+    if purchase.get("listing_status") == SOLD_PENDING_PRICE:
+        return False
+    price = purchase.get("sale_price")
+    try:
+        return price is None or float(price) <= 0
+    except (TypeError, ValueError):
+        return False
+
 
 def positive_price(value):
     try:
