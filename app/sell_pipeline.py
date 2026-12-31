@@ -11,6 +11,7 @@ from app.accounts import get_current_account
 from app.config_loader import get_steam_credentials, load_app_config_validated
 from app.config_schema import DEFAULTS, merge
 from app.inventory_cs2 import scan_cs2_inventory
+from app.inventory_holdings import is_holding
 from app.pipeline_context import PipelineContext
 from app.services.account_region import refresh_account_region_currency
 from app.strategy_engine import apply_strategy_to_config, evaluate_strategy_runtime_modules
@@ -193,7 +194,7 @@ def _build_listing_plan(
         market_hash_name = (it.get("market_hash_name") or name).strip()
         aid = str(it.get("assetid", "")).strip()
 
-        if aid in seen_assetids:
+        if aid in seen_assetids or (ok_listings and aid in active_listing_ids):
             continue
         seen_assetids.add(aid)
         if not market_hash_name:
@@ -206,15 +207,10 @@ def _build_listing_plan(
             continue
 
         # Same-name in-steam cap check
-        if ok_listings and listing_assetid_to_name:
+        if ok_listings:
             steam_same_name = sum(
                 1 for lid in active_listing_ids
-                if (listing_assetid_to_name.get(lid) or "").strip() == market_hash_name
-            )
-        elif ok_listings:
-            steam_same_name = sum(
-                1 for lid in active_listing_ids
-                if (assetid_to_name_map.get(lid) or "").strip() == market_hash_name
+                if (listing_assetid_to_name.get(lid) or assetid_to_name_map.get(lid) or "").strip() == market_hash_name
             )
         else:
             steam_same_name = sum(
@@ -398,13 +394,8 @@ def _find_buy_record(purchases_snapshot: list, aid: str, market_hash_name: str) 
         # Do not let stale/finished records authorize another listing.  These
         # checks also protect against a stale inventory snapshot immediately
         # after a listing or sale.
-        sale_price = p.get("sale_price")
-        if sale_price is not None:
-            try:
-                if float(sale_price) > 0:
-                    continue
-            except (TypeError, ValueError):
-                continue
+        if not is_holding(p):
+            continue
         if p.get("sold_at") not in (None, "", 0, 0.0):
             continue
         if p.get("pending_receipt") or p.get("listing"):

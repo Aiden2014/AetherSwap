@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field
 from typing import Optional
 from app.state import get_inventory, is_steam_background_allowed, log, set_inventory
 from app.inventory_cs2 import scan_cs2_inventory
+from app.inventory_holdings import is_holding
 from app.pipeline import run_sell_phase_on_inventory_update
 from app.config_loader import get_steam_credentials, load_app_config_validated
 from app.shared_market import get_steam_smart_price_cny, batch_fetch_prices
@@ -241,7 +242,7 @@ def api_market_prices():
     holdings_names = {
         (p.get("name") or "").strip()
         for p in purchases
-        if not (p.get("sale_price") is not None and float(p.get("sale_price") or 0) > 0)
+        if is_holding(p)
     }
     all_names = {n for n in (inv_names | holdings_names) if n}
     if not all_names:

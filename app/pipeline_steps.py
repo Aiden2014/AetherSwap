@@ -9,6 +9,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from app.inventory_holdings import is_holding
 from app.services.iflow_client import fetch_iflow_rows as _fetch_iflow_rows
 from app.state import get_purchases, get_status, set_status, PAYMENT_POLL_TIMEOUT_SECONDS
 from app.strategy_engine import evaluate_strategy_runtime_modules, is_strategy_module_enabled
@@ -1736,8 +1737,10 @@ def lock_and_confirm_payment(
         held_same = 0
         if market_hash_name and held_same_guard_enabled:
             purchases_snapshot = get_purchases()
-            holdings = [p for p in purchases_snapshot if not (p.get("sale_price") and float(p.get("sale_price", 0) or 0) > 0)]
-            held_same = sum(1 for p in holdings if (p.get("name") or "").strip() == market_hash_name)
+            held_same = sum(
+                1 for p in purchases_snapshot
+                if (p.get("name") or "").strip() == market_hash_name and is_holding(p)
+            )
         if not _buff_orders_cache_is_fresh(item, orders_cache_ttl):
             if log_fn:
                 log_fn(

@@ -53,6 +53,8 @@ def test_unsold_same_name_does_not_authorize_different_asset():
 
 
 def test_exact_asset_must_still_be_a_current_holding():
+    pending = _purchase(listing_status="sold_pending_price")
+    assert _find_buy_record([pending], "asset-owned", ITEM_NAME) is None
     assert _find_buy_record([_purchase(sale_price=120.0)], "asset-owned", ITEM_NAME) is None
     assert _find_buy_record([_purchase(sold_at=1_700_000_000.0)], "asset-owned", ITEM_NAME) is None
     assert _find_buy_record([_purchase(pending_receipt=True)], "asset-owned", ITEM_NAME) is None
@@ -68,6 +70,22 @@ def test_exact_current_asset_is_authorized():
 
 def test_missing_inventory_assetid_fails_closed():
     assert _find_buy_record([_purchase()], "", ITEM_NAME) is None
+
+
+def test_listing_plan_uses_local_names_for_partial_market_descriptions():
+    with patch("app.sell_pipeline.get_sell_orders_cny") as get_orders:
+        plan = _build_listing_plan(
+            ctx=_ctx(), cfg={}, session=MagicMock(), sell_strategy=1,
+            sellable=[_inventory_item("owned")],
+            pipeline_cfg={"max_listings_per_item": 1},
+            purchases_snapshot=[_purchase("owned")],
+            ok_listings=True, active_listing_ids={"a", "b"},
+            listing_assetid_to_name={"a": "Other"},
+            assetid_to_name_map={"b": ITEM_NAME},
+            account_currency="CNY", rate_map={},
+        )
+    assert plan == []
+    get_orders.assert_not_called()
 
 
 def test_listing_plan_never_prices_or_lists_same_name_personal_item():

@@ -10,7 +10,6 @@ from typing import Optional
 from app.state import (
     get_status,
     get_purchases,
-    get_sales,
     is_steam_background_allowed,
     log,
     set_buff_auth_expired,
@@ -26,6 +25,7 @@ from app.config_loader import (
 )
 from app.notify import send_pushplus, build_holdings_report_content, compute_holdings_stats
 from app.inventory_cs2 import scan_cs2_inventory
+from app.inventory_holdings import SOLD_PENDING_PRICE, is_holding, positive_price
 from app.accounts import get_current_account, update_account
 _HOLDINGS_REPORT_LAST_FILE = Path(__file__).resolve().parent.parent.parent / "config" / "holdings_report_last.json"
 _HOLDINGS_REPORT_WAIT_INTERVAL = 60
@@ -66,25 +66,26 @@ def _save_last_pl_pct(pl_pct: float) -> None:
             json.dump({"pl_pct": pl_pct}, f)
     except Exception:
         pass
-def _enrich_purchases_with_current_prices(transactions: list) -> None:
+
+def _priced_holdings() -> list:
     from app.shared_market import batch_fetch_prices
-    purchases = [t for t in transactions if t.get("type") == "purchase"]
-    if not purchases:
-        return
-    names: set = set()
-    for t in purchases:
-        if t.get("sale_price") is not None:
-            continue
-        name = (t.get("name") or "").strip()
-        if name:
-            names.add(name)
+
+    holdings = [p.copy() for p in get_purchases() if is_holding(p)]
+    names = {(p.get("name") or "").strip() for p in holdings}
+    names.discard("")
     if not names:
-        return
+        return []
     prices = batch_fetch_prices(names)
-    for t in purchases:
-        name = (t.get("name") or "").strip()
-        if name in prices and t.get("sale_price") is None:
-            t["current_market_price"] = prices[name]
+    for purchase in holdings:
+        name = (purchase.get("name") or "").strip()
+        if prices.get(name) is None:
+            return []
+        purchase["current_market_price"] = prices[name]
+        if purchase.get("market_price") is not None:
+            purchase["market_price"] = round(float(purchase["market_price"]), 2)
+    return holdings
+
+
 def run_holdings_report_once(force: bool = False) -> bool:
     if not force and not is_steam_background_allowed():
         return False
@@ -96,29 +97,10 @@ def run_holdings_report_once(force: bool = False) -> bool:
     resell_ratio = float(cfg.get("pipeline", {}).get("resell_ratio", 0.85))
     if resell_ratio <= 0:
         resell_ratio = 0.85
-    def _build_out():
-        purchases = get_purchases()
-        out = []
-        for i, p in enumerate(purchases):
-            row = {"type": "purchase", "idx": i, "name": p.get("name", ""), "price": float(p.get("price", 0)), "market_price": p.get("market_price"), "sale_price": p.get("sale_price")}
-            if row["market_price"] is not None:
-                row["market_price"] = round(float(row["market_price"]), 2)
-            out.append(row)
-        return out, purchases
-    def _enriched_holdings(out):
-        _enrich_purchases_with_current_prices(out)
-        return [t for t in out if t.get("type") == "purchase" and (t.get("sale_price") is None or float(t.get("sale_price", 0) or 0) <= 0)]
-    out, purchases = _build_out()
-    holdings = [p for p in purchases if not (p.get("sale_price") is not None and float(p.get("sale_price", 0) or 0) > 0)]
+    holdings = _priced_holdings()
     if not holdings:
         return False
-    holdings_enriched = _enriched_holdings(out)
-    if not holdings_enriched:
-        return False
-    all_have_price = all(t.get("current_market_price") is not None for t in holdings_enriched)
-    if not all_have_price:
-        return False
-    _, total_mp, _, _, pl_pct, _ = compute_holdings_stats(holdings_enriched, resell_ratio)
+    _, _, _, _, pl_pct, _ = compute_holdings_stats(holdings, resell_ratio)
     if not force:
         drop_threshold_pct = float(notify_cfg.get("holdings_report_change_threshold_pct", 20) or 20)
         last_pl_pct = _load_last_pl_pct()
@@ -131,7 +113,7 @@ def run_holdings_report_once(force: bool = False) -> bool:
         drop = last_pl_pct - pl_pct  
         if drop < drop_threshold_pct:
             return False
-    content = build_holdings_report_content(holdings_enriched, resell_ratio)
+    content = build_holdings_report_content(holdings, resell_ratio)
     ok = send_pushplus(token, "持有饰品紧急回报" if not force else "持有饰品定时回报", content)
     if ok and pl_pct is not None:
         _save_last_pl_pct(pl_pct)
@@ -339,144 +321,112 @@ def receive_worker() -> None:
             log(f"receive_worker 异常 {type(e).__name__}: {e}", "error", category="receive")
             _worker_alert("receive_worker", e)
             time.sleep(60)
-def listing_check_worker() -> None:
+
+def _sync_market_sales(pipeline_cfg: dict) -> None:
     from app.steam_listings import fetch_my_listings, fetch_my_history_sold
+    from app.sync_sold import apply_history_sale
+
+    listed = set()
+    pending = set()
+    for purchase in get_purchases():
+        aid = str(purchase.get("assetid") or "").strip()
+        if not aid or positive_price(purchase.get("sale_price")) is not None:
+            continue
+        key = (purchase.get("_db_id"), aid)
+        if purchase.get("listing_status") == SOLD_PENDING_PRICE:
+            pending.add(key)
+        elif purchase.get("listing"):
+            listed.add(key)
+    if not listed and not pending:
+        return
+
+    cookies = get_steam_credentials().get("cookies") or ""
+    if not cookies:
+        return
+    debug = pipeline_cfg.get("steam_listings_debug") or pipeline_cfg.get("verbose_debug")
+    debug_fn = (lambda message: log(message, "debug", category="steam")) if debug else None
+    missing = set()
+    if listed:
+        ok, active_ids, err, _ = fetch_my_listings(cookies, debug_fn=debug_fn)
+        if ok:
+            missing = {key for key in listed if key[1] not in active_ids}
+        else:
+            log(f"[listing_check] 在售列表读取失败，保留原记录: {err}", "warn", category="steam")
+    if not missing and not pending:
+        return
+
+    confirmed = set()
+    ok, prices, err = fetch_my_history_sold(
+        cookies, debug_fn=debug_fn, sold_assetids_out=confirmed,
+    )
+    if not ok:
+        log(f"[listing_check] 成交历史读取失败，保留原记录: {err}", "warn", category="steam")
+        return
+    confirmed.update(prices)
+
+    # Re-read after the network requests so a manual sale or delisting wins.
+    new_sales = 0
+    new_priced_sales = 0
+    sold_at = time.time()
+    for idx, purchase in enumerate(get_purchases()):
+        aid = str(purchase.get("assetid") or "").strip()
+        db_id = purchase.get("_db_id")
+        key = (db_id, aid)
+        was_pending = purchase.get("listing_status") == SOLD_PENDING_PRICE
+        if was_pending:
+            if key not in pending or positive_price(prices.get(aid)) is None:
+                continue
+        elif key not in missing or not purchase.get("listing"):
+            continue
+        if positive_price(purchase.get("sale_price")) is not None:
+            continue
+
+        if aid in confirmed:
+            fields = apply_history_sale(purchase, prices.get(aid), sold_at)
+            if not fields:
+                continue
+        else:
+            fields = {"listing": False, "listing_status": "error"}
+
+        updated = update_purchase_by_id(db_id, fields) if db_id else update_purchase(idx, fields)
+        if not updated or was_pending or aid not in confirmed:
+            continue
+        new_sales += 1
+        if fields.get("sale_price") is not None:
+            new_priced_sales += 1
+
+    # A later price correction must not trigger a second inventory refresh or sale.
+    if not new_sales:
+        return
+    log(
+        f"[listing_check] Steam 历史确认售出 {new_sales} 件，"
+        f"其中成功回读价格 {new_priced_sales} 件；刷新库存",
+        "info", category="steam",
+    )
+    ok, items, err = scan_cs2_inventory()
+    if not ok:
+        log(f"[listing_check] 售出后刷新库存失败: {err}", "warn", category="steam")
+        return
+    set_inventory(items)
+    if new_priced_sales:
+        from app.sell_pipeline import run_sell_phase_on_inventory_update
+        run_sell_phase_on_inventory_update(items)
+
+
+def listing_check_worker() -> None:
     while True:
         try:
-            cfg = load_app_config_validated()
-            interval = max(60, int(cfg.get("pipeline", {}).get("listing_check_interval_seconds", 600) or 600))
+            pipeline_cfg = load_app_config_validated().get("pipeline") or {}
+            interval = max(60, int(pipeline_cfg.get("listing_check_interval_seconds", 600) or 600))
             time.sleep(interval)
-            if not is_steam_background_allowed():
-                continue
-            purchases = get_purchases()
-            listing_idx = [(i, p) for i, p in enumerate(purchases) if p.get("listing") and p.get("assetid")]
-            if not listing_idx:
-                continue
-            cred = get_steam_credentials()
-            cookies = cred.get("cookies") or ""
-            if not cookies:
-                continue
-            pipeline_cfg = cfg.get("pipeline") or {}
-            steam_debug = bool(pipeline_cfg.get("steam_listings_debug") or pipeline_cfg.get("verbose_debug"))
-            debug_fn = (lambda m: log(m, "debug", category="steam")) if steam_debug else None
-            ok, active_ids, err, _ = fetch_my_listings(cookies, debug_fn=debug_fn)
-            if not ok:
-                continue
-            not_in_active = [(i, p) for i, p in listing_idx if str(p.get("assetid") or "") and str(p.get("assetid") or "") not in active_ids]
-            if steam_debug and not_in_active:
-                log(f"[listing_check] 本地 {len(listing_idx)} 条在售, Steam 活跃 {len(active_ids)}, 可能已售 {len(not_in_active)} 条", "debug", category="steam")
-            if not not_in_active:
-                continue
-            sold_assetids: set = set()
-            ok2, sold_map, _ = fetch_my_history_sold(
-                cookies,
-                debug_fn=debug_fn,
-                sold_assetids_out=sold_assetids,
-            )
-            # A partial set must not be trusted if the history request failed.
-            if not ok2:
-                sold_assetids.clear()
-
-            seen_aids = set()
-            sold_updates = 0
-            confirmed_sold_updates = 0
-            for _i, p in not_in_active:
-                aid = str(p.get("assetid") or "")
-                if not aid or aid in seen_aids:
-                    continue
-                seen_aids.add(aid)
-                db_id = p.get("_db_id")
-                confirmed_sold = aid in sold_assetids
-                if confirmed_sold:
-                    confirmed_sold_updates += 1
-                sale_price_rounded = (
-                    round(sold_map[aid], 2)
-                    if confirmed_sold and aid in sold_map
-                    else None
-                )
-
-                if db_id:
-                    if sale_price_rounded is not None:
-                        sold_at = time.time()
-                        update_purchase_by_id(
-                            db_id,
-                            {
-                                "sale_price": sale_price_rounded,
-                                "sold_at": sold_at,
-                                "listing": False,
-                                "listing_status": None,
-                            },
-                        )
-                        sold_updates += 1
-                    elif confirmed_sold:
-                        update_purchase_by_id(
-                            db_id,
-                            {"listing": False, "listing_status": "sold_pending_price"},
-                        )
-                    else:
-                        update_purchase_by_id(
-                            db_id,
-                            {"listing": False, "listing_status": "error"},
-                        )
-                else:
-                    current = get_purchases()
-                    matched = [
-                        j for j, q in enumerate(current)
-                        if str(q.get("assetid") or "") == aid
-                    ]
-                    if sale_price_rounded is not None:
-                        sold_at = time.time()
-                        for idx in matched:
-                            update_purchase(
-                                idx,
-                                {
-                                    "sale_price": sale_price_rounded,
-                                    "sold_at": sold_at,
-                                    "listing": False,
-                                    "listing_status": None,
-                                },
-                            )
-                        if matched:
-                            sold_updates += 1
-                    elif confirmed_sold:
-                        for idx in matched:
-                            update_purchase(
-                                idx,
-                                {"listing": False, "listing_status": "sold_pending_price"},
-                            )
-                    else:
-                        for idx in matched:
-                            update_purchase(
-                                idx,
-                                {"listing": False, "listing_status": "error"},
-                            )
-
-            # Inventory must be refreshed for confirmed sales even when Steam's
-            # Sold status is known but the amount/currency is temporarily unreadable.
-            # Do not trigger auto-listing solely because a sale price is pending.
-            if confirmed_sold_updates > 0:
-                log(
-                    f"[listing_check] Steam 历史确认售出 {confirmed_sold_updates} 件，"
-                    f"其中成功回读价格 {sold_updates} 件；刷新库存",
-                    "info",
-                    category="steam",
-                )
-                ok_inv, inv_items, inv_err = scan_cs2_inventory()
-                if ok_inv:
-                    set_inventory(inv_items)
-                    if sold_updates > 0:
-                        from app.sell_pipeline import run_sell_phase_on_inventory_update
-                        run_sell_phase_on_inventory_update(inv_items)
-                else:
-                    log(
-                        f"[listing_check] 售出后刷新库存失败: {inv_err}",
-                        "warn",
-                        category="steam",
-                    )
+            if is_steam_background_allowed():
+                _sync_market_sales(pipeline_cfg)
         except Exception as e:
             log(f"listing_check_worker 异常 {type(e).__name__}: {e}", "error", category="steam")
             _worker_alert("listing_check_worker", e)
             time.sleep(60)
+
+
 def _detect_account_currency_from_history() -> Optional[str]:
     """Derive the account currency from the newest priced market history event."""
     try:

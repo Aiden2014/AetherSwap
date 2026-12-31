@@ -22,6 +22,7 @@ from app.config_loader import (
     load_app_config_validated,
 )
 from app.shared_market import get_steam_smart_price_cny, batch_fetch_prices
+from app.inventory_holdings import is_holding
 from steam.client import SteamListingResolutionError
 router = APIRouter()
 STEAM_FEE_FACTOR = 1.15
@@ -88,22 +89,15 @@ def _fetch_steam_lowest_cny(market_hash_name: str, app_id: int = 730) -> Optiona
     return prices.get(name)
 def _enrich_purchases_with_current_prices(transactions: list) -> None:
     """Fill current_market_price on unsold purchase records using shared batch_fetch_prices."""
-    purchases = [t for t in transactions if t.get("type") == "purchase"]
-    if not purchases:
-        return
-    names: set = set()
-    for t in purchases:
-        if t.get("sale_price") is not None:
-            continue
-        name = (t.get("name") or "").strip()
-        if name:
-            names.add(name)
+    purchases = [t for t in transactions if t.get("type") == "purchase" and is_holding(t)]
+    names = {(t.get("name") or "").strip() for t in purchases}
+    names.discard("")
     if not names:
         return
     prices = batch_fetch_prices(names)
     for t in purchases:
         name = (t.get("name") or "").strip()
-        if name in prices and t.get("sale_price") is None:
+        if name in prices:
             t["current_market_price"] = prices[name]
 @router.get("/api/purchases")
 def api_purchases():
@@ -243,6 +237,8 @@ def api_update_transaction(body: TransactionUpdateBody):
             data["listing_status"] = None
     ok = False
     if body.type == "purchase":
+        if data.get("sale_price"):
+            data.update(listing=False, listing_status=None)
         ok = update_purchase_by_id(body.db_id, data) if body.db_id else update_purchase(body.idx, data)
     elif body.type == "sale":
         ok = update_sale(body.idx, data)  
