@@ -4,7 +4,6 @@ from typing import Callable, Dict, Optional, Set, Tuple
 from urllib.parse import urlencode
 import requests
 STEAM_REQUEST_TIMEOUT = 25
-STEAM_REQUEST_TIMEOUT = 25
 STEAM_REQUEST_RETRIES = 2
 STEAM_REQUEST_RETRY_DELAY = 3
 from utils.proxy_manager import get_proxy_manager
@@ -112,71 +111,76 @@ def _extract_js_var(html: str, var_name: str) -> str:
 def _debug(debug_fn: Optional[Callable[[str], None]], msg: str) -> None:
     if debug_fn:
         debug_fn(msg)
-def _parse_assets_730_2(market_data: dict, debug_fn: Optional[Callable[[str], None]] = None) -> Dict[str, dict]:
-    assets_dict = (market_data.get("assets") or {}).get("730", {}).get("2", {})
-    if not isinstance(assets_dict, dict):
-        return {}
-    out = {}
-    for aid, info in assets_dict.items():
-        if not isinstance(info, dict):
-            continue
-        canonical_id = str((info.get("id") or aid)).strip()
-        if canonical_id:
-            out[canonical_id] = info
-    return out
-def _parse_sell_listings_from_html(html: str, debug_fn: Optional[Callable[[str], None]] = None) -> Tuple[Set[str], Dict[str, str]]:
-    assetids: Set[str] = set()
-    name_by_assetid: Dict[str, str] = {}
-    listing_js = _extract_js_var(html, "g_rgListingInfo")
-    inventory_js = _extract_js_var(html, "g_rgInventory")
-    if not listing_js or not inventory_js:
-        return assetids, name_by_assetid
-    try:
-        listings = json.loads(listing_js)
-    except (json.JSONDecodeError, TypeError):
-        return assetids, name_by_assetid
-    try:
-        inventory = json.loads(inventory_js)
-    except (json.JSONDecodeError, TypeError):
-        inventory = {}
-    item_db: Dict[str, dict] = {}
-    for appid, ctx_dict in (inventory if isinstance(inventory, dict) else {}).items():
-        if not isinstance(ctx_dict, dict):
-            continue
-        for ctx, asset_dict in ctx_dict.items():
-            if not isinstance(asset_dict, dict):
-                continue
-            for aid, details in asset_dict.items():
-                if isinstance(details, dict):
-                    item_db[str(aid)] = details
-    for list_id, info in (listings if isinstance(listings, dict) else {}).items():
-        if not isinstance(info, dict):
-            continue
-        asset = info.get("asset")
-        if not isinstance(asset, dict):
-            continue
-        aid = str(asset.get("id", "")).strip()
-        if not aid:
-            continue
-        assetids.add(aid)
-        details = item_db.get(aid, {})
-        h = (details.get("market_hash_name") or "").strip()
-        if h:
-            name_by_assetid[aid] = h
-    return assetids, name_by_assetid
-def _iter_action_listing_items(data: dict):
-    """Yield (listingid, item) from either the new rgItems or legacy rgListings shape."""
-    items = data.get("rgItems")
-    if items is None:
-        items = data.get("rgListings")
-    if isinstance(items, dict):
-        for key, info in items.items():
-            if isinstance(info, dict):
-                yield str(key), info
-    elif isinstance(items, list):
-        for info in items:
-            if isinstance(info, dict):
-                yield "", info
+
+
+def _market_id(value) -> str:
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return ""
+    text = str(value).strip()
+    if not text or text == "0" or text.startswith("-"):
+        return ""
+    return text
+
+
+def _action_data(payload: dict, label: str) -> dict:
+    """Validate each envelope and retain pagination fields outside nested data."""
+    metadata = {}
+    node = payload
+    for _ in range(6):
+        if not isinstance(node, dict):
+            raise ValueError(f"Steam {label}接口返回 data 格式异常")
+        if "eResult" in node and _nonnegative_int(node["eResult"]) != 1:
+            raise ValueError(f"Steam {label}接口返回 eResult={node['eResult']}")
+        if "success" in node and node["success"] not in (True, "1"):
+            raise ValueError(f"Steam {label}接口返回失败")
+        for key in ("cTotal", "cTotalListings"):
+            if key in node:
+                count = _nonnegative_int(node[key])
+                if count is None or count != metadata.get("cTotal", count):
+                    raise ValueError(f"{key} 无效或与其他总数字段冲突")
+                metadata["cTotal"] = count
+        if "bMore" in node:
+            flag = node["bMore"]
+            if flag not in (True, False, "1", "0"):
+                raise ValueError("bMore 格式异常")
+            more = flag in (True, "1")
+            if more != metadata.get("bMore", more):
+                raise ValueError("bMore 字段冲突")
+            metadata["bMore"] = more
+        if "data" not in node:
+            return {**node, **metadata}
+        node = node["data"]
+    raise ValueError(f"Steam {label}接口响应嵌套过深")
+
+
+class _ActionPages:
+    """Track the next fixed offset and whether Steam promised more rows."""
+
+    def __init__(self, page_size: int):
+        self.page_size = page_size
+        self.start = 0
+        self.total = None
+        self.expect_rows = False
+
+    def advance(self, data: dict, count: int) -> bool:
+        total = data.get("cTotal", self.total)
+        if self.total is not None and self.total != total:
+            raise ValueError("分页总数变化")
+        if self.expect_rows and not count:
+            raise ValueError("分页提前返回空列表")
+        end = self.start + count
+        more = data.get("bMore")
+        if total is not None:
+            if end > total or (more is not None and more != (end < total)):
+                raise ValueError(f"分页与总数不符（已读取 {end}，总数 {total}）")
+            more = end < total
+        if count > self.page_size or (more and count < self.page_size):
+            raise ValueError(f"分页行数异常（起点 {self.start}，收到 {count} 行）")
+        self.total = total
+        self.start = end
+        self.expect_rows = more is True
+        # A full page without metadata needs a probe, which may legitimately be empty.
+        return more if more is not None else count == self.page_size
 
 
 def _action_listing_id(info: dict) -> str:
@@ -185,7 +189,7 @@ def _action_listing_id(info: dict) -> str:
         if not isinstance(source, dict):
             continue
         for key in ("listingid", "listing_id"):
-            value = str(source.get(key) or "").strip()
+            value = _market_id(source.get(key))
             if value:
                 return value
     return ""
@@ -200,14 +204,14 @@ def _action_listing_assetid(info: dict) -> str:
         if not isinstance(asset, dict):
             continue
         for key in ("id", "assetid"):
-            value = str(asset.get(key) or "").strip()
+            value = _market_id(asset.get(key))
             if value:
                 return value
     for source in (listing, info):
         if not isinstance(source, dict):
             continue
         for key in ("assetid", "asset_id"):
-            value = str(source.get(key) or "").strip()
+            value = _market_id(source.get(key))
             if value:
                 return value
     return ""
@@ -224,29 +228,107 @@ def _action_listing_name(info: dict) -> str:
     return ""
 
 
+def _add_listings(items, assetids, names, seen_listing_ids):
+    if isinstance(items, dict):
+        rows = items.items()
+    elif isinstance(items, list):
+        rows = (("", item) for item in items)
+    else:
+        raise ValueError("缺少有效的 rgItems 或 rgListings")
+    for key, info in rows:
+        if not isinstance(info, dict):
+            raise ValueError("在售行格式异常")
+        listing_id = _action_listing_id(info) or _market_id(key)
+        if listing_id:
+            if listing_id in seen_listing_ids:
+                raise ValueError("在售 listingid 重复")
+            seen_listing_ids.add(listing_id)
+        aid = _action_listing_assetid(info)
+        if not aid or aid in assetids:
+            raise ValueError("在售行 assetid 缺失、无效或重复")
+        assetids.add(aid)
+        name = _action_listing_name(info)
+        if name:
+            names[aid] = name
+
+
+def _legacy_assets(assets: dict) -> Dict[str, dict]:
+    if assets == []:
+        return {}
+    if not isinstance(assets, dict):
+        raise ValueError("旧版在售接口缺少有效的 assets")
+    result = {}
+    for contexts in assets.values():
+        if not isinstance(contexts, dict):
+            raise ValueError("旧版在售资产上下文格式异常")
+        for items in contexts.values():
+            if not isinstance(items, dict):
+                raise ValueError("旧版在售资产列表格式异常")
+            for key, details in items.items():
+                if not isinstance(details, dict):
+                    raise ValueError("旧版在售资产格式异常")
+                aid = _market_id(details.get("id", key))
+                if not aid or aid in result:
+                    raise ValueError("旧版在售 assetid 无效或重复")
+                result[aid] = details
+    return result
+
+
+def _fetch_legacy_listings(cookies, headers, debug_fn):
+    r = _get_with_retry(MYLISTINGS_HTML_URL, {"tab": "sell"}, headers, cookies, debug_fn)
+    if r is None or r.status_code != 200:
+        return False, set(), "旧版 Steam 在售页面不可用", {}
+    html = r.text or ""
+    assetids = set()
+    names = {}
+    if "g_rgListingInfo" in html:
+        listings = json.loads(_extract_js_var(html, "g_rgListingInfo"))
+        assets = _legacy_assets(json.loads(_extract_js_var(html, "g_rgInventory")))
+        _add_listings(listings, assetids, names, set())
+    else:
+        r = _get_with_retry(
+            MYLISTINGS_URL, {"norender": "1", "start": "0", "count": "100"},
+            {**headers, "Accept": "application/json"}, cookies, debug_fn,
+        )
+        if r is None or r.status_code != 200:
+            return False, set(), "旧版 Steam 在售接口不可用", {}
+        data = _action_data(r.json(), "旧版在售")
+        if data.get("success") not in (True, "1"):
+            return False, set(), "旧版 Steam 在售接口返回失败", {}
+        assets = _legacy_assets(data.get("assets"))
+        if "listings" in data:
+            _add_listings(data["listings"], assetids, names, set())
+        else:
+            assetids.update(assets)
+        if data.get("bMore"):
+            return False, set(), "旧版 Steam 在售列表不完整", {}
+        for key in ("total_count", "num_active_listings", "cTotal"):
+            if key in data and _nonnegative_int(data[key]) != len(assetids):
+                return False, set(), "旧版 Steam 在售列表不完整", {}
+    for aid in assetids:
+        name = _action_listing_name(assets.get(aid, {}))
+        if name:
+            names[aid] = name
+    return True, assetids, "", names
+
+
 def _fetch_my_listings_via_actions(
     cookies: dict, headers: dict, debug_fn: Optional[Callable[[str], None]]
 ) -> Tuple[bool, Set[str], str, Dict[str, str]]:
-    """Read active sell listings from the post-2026-11 Steam market query action.
-
-    Steam retired /market/mylistings/ (now HTTP 404) when the market was rebuilt.
-    The replacement is GET /market/actions?q=QueryMyListings, which must be paged
-    in fixed 50-item steps and returns {"data":{"eResult":1,"rgItems":[],"cTotal":N}}.
-    """
+    """Read the complete active category in fixed 50-item steps."""
     assetids: Set[str] = set()
-    name_by_assetid: Dict[str, str] = {}
+    names: Dict[str, str] = {}
     seen_listing_ids: Set[str] = set()
-    total: Optional[int] = None
-    start = 0
+    pages = _ActionPages(MYLISTINGS_PAGE_SIZE)
     action_headers = {
         **headers,
         "Accept": "application/json, text/plain, */*",
         "X-Requested-With": "XMLHttpRequest",
         "x-valve-request-type": "queryAction",
     }
-    for _ in range(MYLISTINGS_MAX_PAGES):
+    for page in range(MYLISTINGS_MAX_PAGES):
         qp = json.dumps(
-            [start, MYLISTINGS_PAGE_SIZE, {"bGetAllData": True, "category": "active"}],
+            [pages.start, MYLISTINGS_PAGE_SIZE, {"bGetAllData": True, "category": "active"}],
             ensure_ascii=False,
             separators=(",", ":"),
         )
@@ -259,6 +341,11 @@ def _fetch_my_listings_via_actions(
         )
         if r is None:
             return False, set(), "Steam 在售接口无响应", {}
+        # Only an unavailable endpoint can fall back. Never replace an
+        # incomplete snapshot or a rejected request with legacy data.
+        if page == 0 and r.status_code in (404, 405, 410):
+            _debug(debug_fn, f"[mylistings] HTTP {r.status_code}，回退旧版页面解析")
+            return _fetch_legacy_listings(cookies, headers, debug_fn)
         if r.status_code == 401:
             return False, set(), "未登录 Steam", {}
         if r.status_code != 200:
@@ -267,51 +354,18 @@ def _fetch_my_listings_via_actions(
             payload = r.json()
         except Exception:
             return False, set(), "Steam 在售接口返回非 JSON", {}
-        if not isinstance(payload, dict):
-            return False, set(), "Steam 在售接口返回格式异常", {}
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            data = payload
-        e_result = data.get("eResult")
-        if e_result is not None:
-            try:
-                if int(e_result) != 1:
-                    return False, set(), f"Steam 在售接口返回 eResult={e_result}", {}
-            except (TypeError, ValueError):
-                return False, set(), f"Steam 在售接口返回 eResult={e_result}", {}
-        if total is None:
-            raw_total = data.get("cTotal", data.get("cTotalListings"))
-            try:
-                total = int(raw_total)
-            except (TypeError, ValueError):
-                total = 0
-        page_items = 0
-        for key, info in _iter_action_listing_items(data):
-            page_items += 1
-            listing_id = _action_listing_id(info) or key
-            if listing_id:
-                if listing_id in seen_listing_ids:
-                    continue
-                seen_listing_ids.add(listing_id)
-            aid = _action_listing_assetid(info)
-            if not aid:
-                continue
-            assetids.add(aid)
-            name = _action_listing_name(info)
-            if name:
-                name_by_assetid[aid] = name
-        if page_items == 0:
-            break
-        if data.get("bMore") is False:
-            break
-        start += MYLISTINGS_PAGE_SIZE
-        if total and start >= total:
-            break
-    if total and total > 0 and not assetids:
-        # Steam reported listings but none carried an asset id. Treating that as
-        # "nothing is listed" would make the sell pipeline double-list items.
-        return False, set(), "Steam 在售接口未返回可用的 assetid", {}
-    return True, assetids, "", name_by_assetid
+        try:
+            data = _action_data(payload, "在售")
+            items = data.get("rgItems")
+            if items is None:
+                items = data.get("rgListings")
+            _add_listings(items, assetids, names, seen_listing_ids)
+            more = pages.advance(data, len(items))
+        except ValueError as exc:
+            return False, set(), f"Steam 在售接口第 {page + 1} 页异常: {exc}", {}
+        if not more:
+            return True, assetids, "", names
+    return False, set(), "Steam 在售列表超过分页上限", {}
 
 
 def fetch_my_listings(cookies, debug_fn: Optional[Callable[[str], None]] = None) -> Tuple[bool, Set[str], str, Dict[str, str]]:
@@ -324,66 +378,28 @@ def fetch_my_listings(cookies, debug_fn: Optional[Callable[[str], None]] = None)
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         }
-        ok_actions, action_assetids, err_actions, action_names = _fetch_my_listings_via_actions(
-            c, headers, debug_fn
-        )
-        if ok_actions:
-            _debug(
-                debug_fn,
-                f"[mylistings] 新版在售接口 在售 {len(action_assetids)} 个, 有名称 {len(action_names)} 个",
-            )
-            return True, action_assetids, "", action_names
-        _debug(debug_fn, f"[mylistings] 新版在售接口失败({err_actions})，回退旧版页面解析")
-        r = _get_with_retry(MYLISTINGS_HTML_URL, {"tab": "sell"}, headers, c, debug_fn)
-        if r.status_code != 200:
-            return False, set(), err_actions or f"HTTP {r.status_code}", {}
-        html = r.text or ""
-        assetids, name_by_assetid = _parse_sell_listings_from_html(html, debug_fn)
-        if not assetids and "g_rgListingInfo" not in html:
-            headers["Accept"] = "application/json"
-            r2 = _get_with_retry(MYLISTINGS_URL, {"norender": "1", "start": "0", "count": "100"}, headers, c, debug_fn)
-            if r2.status_code == 200:
-                data = r2.json() if r2.text else {}
-                if data.get("success"):
-                    parsed = _parse_assets_730_2(data, debug_fn)
-                    if parsed:
-                        assetids = set(parsed.keys())
-                        name_by_assetid = {
-                            aid: (p.get("market_hash_name") or p.get("name") or "").strip()
-                            for aid, p in parsed.items()
-                            if (p.get("market_hash_name") or p.get("name") or "").strip()
-                        }
-                        _debug(debug_fn, f"[mylistings] 在售 {len(assetids)} 个, 有名称 {len(name_by_assetid)} 个")
-                        return True, assetids, "", name_by_assetid
-                    for appid, ctx_dict in (data.get("assets") or {}).items():
-                        if isinstance(ctx_dict, dict):
-                            for ctx, asset_dict in ctx_dict.items():
-                                if isinstance(asset_dict, dict):
-                                    assetids.update(str(aid) for aid in asset_dict.keys())
-                    _debug(debug_fn, f"[mylistings] 在售 {len(assetids)} 个")
-                    return True, assetids, "", {}
-        if not assetids:
-            return False, set(), err_actions or "未解析到在售列表", {}
-        _debug(debug_fn, f"[mylistings] 在售 {len(assetids)} 个, 有名称 {len(name_by_assetid)} 个")
-        return True, assetids, "", name_by_assetid
+        ok, assetids, err, names = _fetch_my_listings_via_actions(c, headers, debug_fn)
+        if ok:
+            _debug(debug_fn, f"[mylistings] 在售 {len(assetids)} 个, 有名称 {len(names)} 个")
+        return ok, assetids, err, names
     except Exception as e:
         _debug(debug_fn, f"[mylistings] 异常: {type(e).__name__}: {e}")
         return False, set(), str(e)[:120], {}
 
 
-def _whole_cents(value) -> Optional[int]:
+def _nonnegative_int(value) -> Optional[int]:
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
         return value if value >= 0 else None
-    if isinstance(value, str) and value.isdigit():
+    if isinstance(value, str) and value.isdecimal():
         return int(value)
     return None
 
 
 def _wallet_currency_id(currencyid) -> Optional[int]:
     """Steam market amounts carry currencyid = 2000 + wallet currency enum."""
-    raw = _whole_cents(currencyid)
+    raw = _nonnegative_int(currencyid)
     if raw is None or raw <= CURRENCYID_BASE:
         return None
     return raw - CURRENCYID_BASE
@@ -439,19 +455,10 @@ def _fetch_history_page(
         payload = r.json()
     except Exception:
         return None, "Steam 历史接口返回非 JSON"
-    if not isinstance(payload, dict):
-        return None, "Steam 历史接口返回格式异常"
-    data = payload.get("data")
-    if not isinstance(data, dict):
-        data = payload
-    e_result = data.get("eResult")
-    if e_result is not None:
-        try:
-            if int(e_result) != 1:
-                return None, f"Steam 历史接口返回 eResult={e_result}"
-        except (TypeError, ValueError):
-            return None, f"Steam 历史接口返回 eResult={e_result}"
-    return data, ""
+    try:
+        return _action_data(payload, "历史"), ""
+    except ValueError as exc:
+        return None, str(exc)
 
 
 def _find_history_node(data):
@@ -487,18 +494,15 @@ def _history_event(raw: dict) -> dict:
     description = description if isinstance(description, dict) else {}
     purchase = raw.get("purchase")
     purchase = purchase if isinstance(purchase, dict) else {}
-    asset = listing.get("asset")
-    if not isinstance(asset, dict):
-        asset = raw.get("asset")
-    asset = asset if isinstance(asset, dict) else {}
+    # History listings carry the sold asset. Some rgEvents put it on the row.
+    assetid = _action_listing_assetid(listing) or _action_listing_assetid(raw)
     return {
-        "event_type": raw.get("event_type"),
+        "event_type": _nonnegative_int(raw.get("event_type")),
         "time_event": raw.get("time_event"),
-        "listingid": str(listing.get("listingid") or raw.get("listingid") or "").strip(),
-        "asset": asset,
+        "listingid": _action_listing_id(raw),
+        "assetid": assetid,
         "description": description,
         "purchase": purchase,
-        "recognisable": "event_type" in raw or bool(purchase),
     }
 
 
@@ -530,53 +534,40 @@ def fetch_my_history_sales(
         rate_map = _history_rate_map()
         sold: Dict[str, float] = {}
         sold_names: Dict[str, str] = {}
-        sale_rows = 0
-        seen_events: Set[str] = set()
-        start = 0
-        total = None
-        for _ in range(HISTORY_MAX_PAGES):
-            data, err = _fetch_history_page(c, headers, start, HISTORY_PAGE_SIZE, debug_fn)
+        confirmed: Set[str] = set()
+        seen_events = set()
+        pages = _ActionPages(HISTORY_PAGE_SIZE)
+        for page in range(HISTORY_MAX_PAGES):
+            data, err = _fetch_history_page(c, headers, pages.start, HISTORY_PAGE_SIZE, debug_fn)
             if data is None:
                 return False, {}, {}, err
             node = _find_history_node(data)
             if node is None:
-                keys = sorted(data.keys()) if isinstance(data, dict) else []
-                _debug(debug_fn, f"[myhistory] 未找到事件列表, 响应字段: {keys[:20]}")
-                return False, {}, {}, f"Steam 历史接口未返回事件列表（响应字段: {keys[:12]}）"
-            if total is None:
-                raw_total = node.get("cTotal", data.get("cTotal"))
-                try:
-                    total = int(raw_total)
-                except (TypeError, ValueError):
-                    total = 0
+                return False, {}, {}, "Steam 历史接口未返回事件列表"
             rows = _history_rows(node)
-            if not rows:
-                break
-            new_events = 0
+            try:
+                more = pages.advance(node, len(rows))
+            except ValueError as exc:
+                return False, {}, {}, f"Steam 历史接口第 {page + 1} 页异常: {exc}"
             for raw in rows:
                 if not isinstance(raw, dict):
-                    continue
+                    return False, {}, {}, "Steam 历史接口返回的不是历史事件"
                 event = _history_event(raw)
-                if not event["recognisable"]:
-                    sample = sorted(raw.keys())[:12]
-                    _debug(debug_fn, f"[myhistory] 行不是历史事件, 字段: {sample}")
-                    return False, {}, {}, f"Steam 历史接口返回的不是历史事件（行字段: {sample}）"
-                event_key = f"{event['listingid']}|{event['time_event']}"
+                # Only an explicit sale type confirms a sale. Other positive
+                # event codes can coexist with sales in a complete history.
+                if not event["event_type"]:
+                    return False, {}, {}, "Steam 历史接口返回的不是历史事件（event_type 缺失或无效）"
+                assetid = event["assetid"]
+                event_key = (event["listingid"], event["time_event"], event["event_type"], assetid)
                 if event_key in seen_events:
-                    continue
+                    return False, {}, {}, "Steam 历史接口返回重复事件"
                 seen_events.add(event_key)
-                new_events += 1
                 if event["event_type"] != SALE_EVENT_TYPE:
                     continue
-                asset = event["asset"]
-                assetid = str(asset.get("id") or asset.get("assetid") or "").strip()
                 if not assetid:
-                    continue
-                sale_rows += 1
-                # Preserve the authoritative sale signal even when the price cannot
-                # be converted; the caller can show "price pending".
-                if sold_assetids_out is not None:
-                    sold_assetids_out.add(assetid)
+                    return False, {}, {}, "Steam 历史成交行缺少有效的 assetid"
+                # A sale is confirmed even when its price cannot be converted.
+                confirmed.add(assetid)
                 description = event["description"]
                 if description:
                     name = str(
@@ -590,7 +581,7 @@ def fetch_my_history_sales(
                 purchase = event["purchase"]
                 if not purchase:
                     continue
-                cents = _whole_cents(purchase.get("received_amount"))
+                cents = _nonnegative_int(purchase.get("received_amount"))
                 currency_id = _wallet_currency_id(purchase.get("received_currencyid"))
                 if cents is None or cents <= 0 or currency_id is None:
                     _debug(debug_fn, f"[myhistory] 成交金额或币种缺失，跳过价格回读: assetid={assetid}")
@@ -608,16 +599,17 @@ def fetch_my_history_sales(
                         continue
                     cny_raw = raw_amount * rate
                 sold[assetid] = round(cny_raw * 1.15, 2)
-            if new_events == 0:
+            if not more:
                 break
-            start += HISTORY_PAGE_SIZE
-            if total and start >= total:
-                break
+        else:
+            return False, {}, {}, "Steam 历史列表超过分页上限"
         _debug(
             debug_fn,
-            f"[myhistory] 售出事件 {sale_rows} 条, 可回读价格 {len(sold)} 条, "
+            f"[myhistory] 售出资产 {len(confirmed)} 个, 可回读价格 {len(sold)} 条, "
             f"示例: {list(sold.items())[:5]}",
         )
+        if sold_assetids_out is not None:
+            sold_assetids_out.update(confirmed)
         return True, sold, sold_names, ""
     except Exception as e:
         _debug(debug_fn, f"[myhistory] 异常: {type(e).__name__}: {e}")

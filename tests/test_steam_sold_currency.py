@@ -120,12 +120,14 @@ def test_unknown_currency_id_is_not_booked_as_a_price(monkeypatch, tmp_path):
 
 
 def test_history_pages_in_50_aligned_hundreds(monkeypatch, tmp_path):
+    # cTotal counts all events, including rows that are not sales.
+    other = [{"event_type": 2, "listingid": str(i)} for i in range(148)]
     sent = _pages(
         monkeypatch,
         tmp_path,
         [
-            _page([_sale(assetid="a")], c_total=150),
-            _page([_sale(assetid="b")], c_total=150),
+            _page([_sale(assetid="a"), *other[:99]], c_total=150),
+            _page([_sale(assetid="b"), *other[99:]], c_total=150),
         ],
     )
 
@@ -145,20 +147,72 @@ def test_history_names_are_returned_for_repair(monkeypatch, tmp_path):
     assert names == {"123": "AK-47 | Redline"}
 
 
-def test_history_stops_when_a_page_repeats_the_previous_events(monkeypatch, tmp_path):
+def test_repeated_history_page_cannot_complete_the_declared_total(monkeypatch, tmp_path):
+    monkeypatch.setattr(steam_listings, "HISTORY_PAGE_SIZE", 1)
     repeated = _sale(assetid="a")
     sent = _pages(
         monkeypatch,
         tmp_path,
-        [_page([repeated], c_total=500), _page([repeated], c_total=500)],
+        [_page([repeated], c_total=2), _page([repeated], c_total=2)],
     )
 
     ok, sold, err = steam_listings.fetch_my_history_sold(COOKIES)
 
-    assert ok, err
-    assert sold == {"a": 11.5}
-    # The second page added nothing new, so paging stopped instead of looping.
+    assert not ok and err
+    assert sold == {}
     assert len(sent) == 2
+
+
+@pytest.mark.parametrize("second", [
+    _page([], c_total=2),
+    _page([None], c_total=2),
+    _page([{"event_type": 3, "asset": {}}], c_total=2),
+    {"data": 8},
+    {"data": {"eResult": 8, "rgEvents": []}},
+])
+def test_history_failure_does_not_publish_partial_sales(monkeypatch, tmp_path, second):
+    monkeypatch.setattr(steam_listings, "HISTORY_PAGE_SIZE", 1)
+    _pages(monkeypatch, tmp_path, [_page([_sale()], c_total=2), second])
+    confirmed = {"existing"}
+    ok, sold, names, err = steam_listings.fetch_my_history_sales(
+        COOKIES, sold_assetids_out=confirmed
+    )
+    assert not ok and err
+    assert sold == names == {}
+    assert confirmed == {"existing"}
+
+
+@pytest.mark.parametrize("page", [
+    _page([_sale()], c_total=2),
+    {"rgEvents": [_sale()], "bMore": False, "cTotal": 101},
+    {"data": {"cTotal": 1, "data": {"rgItems": []}}},
+])
+def test_history_rejects_truncated_pages(monkeypatch, tmp_path, page):
+    _pages(monkeypatch, tmp_path, [page])
+    ok, sold, err = steam_listings.fetch_my_history_sold(COOKIES)
+    assert not ok and err and not sold
+
+
+def test_history_distinguishes_events_without_listing_or_time(monkeypatch, tmp_path):
+    events = [
+        {"event_type": 2, "asset": {"id": "a"}},
+        {"event_type": 3, "asset": {"id": "a"}},
+        {"event_type": 3, "asset": {"assetid": "b"}, "purchase": _sale()["purchase"]},
+    ]
+    _pages(monkeypatch, tmp_path, [{"data": {"data": _page(events, key="rgEvents")}}])
+    confirmed = {"existing"}
+    ok, sold, err = steam_listings.fetch_my_history_sold(COOKIES, sold_assetids_out=confirmed)
+    assert ok, err
+    assert sold == {"b": 11.5}
+    assert confirmed == {"existing", "a", "b"}
+
+
+def test_history_page_limit_is_not_a_successful_end(monkeypatch, tmp_path):
+    monkeypatch.setattr(steam_listings, "HISTORY_PAGE_SIZE", 1)
+    monkeypatch.setattr(steam_listings, "HISTORY_MAX_PAGES", 1)
+    _pages(monkeypatch, tmp_path, [_page([_sale()], c_total=2)])
+    ok, sold, err = steam_listings.fetch_my_history_sold(COOKIES)
+    assert not ok and err and not sold
 
 
 def test_history_accepts_a_nested_action_payload(monkeypatch, tmp_path):
@@ -190,6 +244,31 @@ def test_history_refuses_rows_that_are_not_events(monkeypatch, tmp_path):
     assert ok is False
     assert sold == {}
     assert "不是历史事件" in err
+
+
+@pytest.mark.parametrize("fields", [
+    {}, {"event_type": None}, {"event_type": True}, {"event_type": 3.0},
+    {"event_type": 0}, {"event_type": -1},
+    {"event_type": ""}, {"event_type": "sold"}, {"event_type": []},
+])
+def test_purchase_without_valid_event_type_invalidates_snapshot(monkeypatch, tmp_path, fields):
+    ambiguous = _sale(assetid="456")
+    del ambiguous["event_type"]
+    ambiguous.update(fields)
+    _pages(monkeypatch, tmp_path, [_page([_sale(), ambiguous])])
+    confirmed = {"existing"}
+    ok, sold, names, err = steam_listings.fetch_my_history_sales(
+        COOKIES, sold_assetids_out=confirmed
+    )
+    assert not ok and "event_type" in err
+    assert sold == names == {}
+    assert confirmed == {"existing"}
+
+
+def test_history_accepts_decimal_event_type_strings(monkeypatch, tmp_path):
+    history = [_sale("sale", event_type="3"), _sale("buy", event_type="4"), _sale("other", event_type=999)]
+    _pages(monkeypatch, tmp_path, [_page(history, key="rgEvents")])
+    assert steam_listings.fetch_my_history_sold(COOKIES) == (True, {"sale": 11.5}, "")
 
 
 def test_missing_login_cookie_is_rejected_without_a_request(monkeypatch, tmp_path):
