@@ -3,10 +3,10 @@
 import json
 import threading
 import time
-from pathlib import Path
 from typing import Any, Callable, Optional
 
 from app.config_loader import get_buff_credentials, update_buff_creds
+from app.services.buff_browser import BUFF_PROFILE_DIR, launch_buff_context
 from app.state import (
     get_pending_payment,
     get_status,
@@ -20,12 +20,6 @@ _buff_auth_lock = threading.RLock()
 _buff_auto_relogin_last_success = 0.0
 BUFF_ACCOUNT_ID = "default"
 BUFF_ORIGIN = "https://buff.163.com/"
-BUFF_BROWSER_LAUNCH_ARGS = [
-    "--disable-blink-features=AutomationControlled",
-    # The authenticated requests.Session deliberately ignores environment and
-    # OS proxies.  Force the BUFF login profile onto the same direct egress.
-    "--no-proxy-server",
-]
 
 _CHALLENGE_MARKERS = (
     "captcha",
@@ -701,8 +695,7 @@ def _try_buff_auto_relogin_impl() -> tuple[bool, str, str]:
         )
         return False, circuit_status, circuit_message
 
-    profile_dir = Path(__file__).resolve().parent.parent.parent / "config" / "playwright_buff"
-    profile_dir.mkdir(parents=True, exist_ok=True)
+    BUFF_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     log("buff_relogin: 开始验证并刷新浏览器会话", "info", category="buff")
 
     context = None
@@ -710,16 +703,9 @@ def _try_buff_auto_relogin_impl() -> tuple[bool, str, str]:
         from playwright.sync_api import sync_playwright
 
         with sync_playwright() as playwright:
-            launch_options = {
-                "headless": True,
-                "args": BUFF_BROWSER_LAUNCH_ARGS,
-            }
             saved_user_agent = str(cred.get("user_agent") or "").strip()
-            if saved_user_agent:
-                launch_options["user_agent"] = saved_user_agent
-            context = playwright.chromium.launch_persistent_context(
-                str(profile_dir),
-                **launch_options,
+            context = launch_buff_context(
+                playwright, BUFF_PROFILE_DIR, headless=True, user_agent=saved_user_agent
             )
             page = context.pages[0] if context.pages else context.new_page()
             page.goto(BUFF_ORIGIN, wait_until="domcontentloaded", timeout=30000)

@@ -8,6 +8,7 @@ import struct
 import tempfile
 import threading
 import time
+import webbrowser
 from pathlib import Path
 from typing import Optional
 from fastapi import APIRouter
@@ -26,7 +27,6 @@ from app.services.steam_auth import (
     try_steam_auto_relogin,
 )
 from app.services.buff_auth import (
-    BUFF_BROWSER_LAUNCH_ARGS,
     BUFF_ACCOUNT_ID,
     BUFF_ORIGIN,
     browser_buff_verification_allowed,
@@ -38,6 +38,7 @@ from app.services.buff_auth import (
     verify_buff_browser_session,
     verify_manual_buff_credentials,
 )
+from app.services.buff_browser import BUFF_PROFILE_DIR, launch_buff_context, missing_browser_executable
 from app.runtime_env import get_runtime_profile
 router = APIRouter()
 _relogin_lock = threading.Lock()
@@ -51,7 +52,6 @@ _relogin_done = threading.Event()
 _relogin_success = False
 _relogin_error = None
 _relogin_thread = None
-_BROWSER_LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled"]
 _RELOGIN_TOTAL_TIMEOUT_SECONDS = 10 * 60
 _RELOGIN_FINISH_WAIT_SECONDS = 30
 def _manual_cookie_required_response(relogin_type: str, reason: str):
@@ -137,7 +137,7 @@ def _looks_like_browser_launch_error(exc: Exception) -> bool:
     )
 def _should_retry_browser_launch(exc: Exception) -> bool:
     text = str(exc).lower()
-    if "executable doesn't exist" in text or "playwright install" in text:
+    if missing_browser_executable(exc):
         return False
     return any(
         marker in text
@@ -153,7 +153,7 @@ def _friendly_browser_launch_error(exc: Exception, relogin_type: str, retried: b
     label = "Steam" if relogin_type == "steam" else "Buff"
     text = str(exc)
     lower = text.lower()
-    if "executable doesn't exist" in lower or "playwright install" in lower:
+    if missing_browser_executable(exc):
         return f"{label} 登录浏览器未安装，请在项目环境执行：python -m playwright install chromium"
     if "processsingleton" in lower or "user data dir" in lower:
         return f"{label} 登录浏览器配置目录正在被占用。请关闭残留的 Chromium/Chrome 窗口后重试，或先使用手动 Cookie 登录。"
@@ -169,17 +169,16 @@ def _friendly_browser_launch_error(exc: Exception, relogin_type: str, retried: b
     return f"{label} 登录浏览器打开失败：{short or type(exc).__name__}"
 def _launch_relogin_context(playwright, profile_dir: Path, relogin_type: str):
     label = "Steam" if relogin_type == "steam" else "Buff"
-    launch_args = (
-        BUFF_BROWSER_LAUNCH_ARGS
-        if relogin_type == "buff"
-        else _BROWSER_LAUNCH_ARGS
-    )
-    try:
+
+    def launch(directory):
+        if relogin_type == "buff":
+            return launch_buff_context(playwright, directory, headless=False)
         return playwright.chromium.launch_persistent_context(
-            str(profile_dir),
-            headless=False,
-            args=launch_args,
-        ), None
+            str(directory), headless=False, chromium_sandbox=True
+        )
+
+    try:
+        return launch(profile_dir), None
     except Exception as first_exc:
         log(
             f"{label} 登录浏览器使用固定目录启动失败: {str(first_exc)[:2000]}",
@@ -192,11 +191,7 @@ def _launch_relogin_context(playwright, profile_dir: Path, relogin_type: str):
         tmp_parent.mkdir(parents=True, exist_ok=True)
         temp_profile = Path(tempfile.mkdtemp(prefix=f"{relogin_type}_", dir=str(tmp_parent)))
         try:
-            context = playwright.chromium.launch_persistent_context(
-                str(temp_profile),
-                headless=False,
-                args=launch_args,
-            )
+            context = launch(temp_profile)
             log(
                 f"{label} 登录浏览器已使用临时目录启动，原目录可能被占用或损坏: {profile_dir}",
                 "info",
@@ -232,7 +227,23 @@ def _maybe_resume_after_buff_cookie_update() -> None:
                 log(f"自动恢复流水线失败: {resume_err}", "warn", category="system")
     except Exception as resume_err:
         log(f"Buff Cookie 更新后的恢复检查失败: {resume_err}", "warn", category="system")
-def _relogin_worker(relogin_type: str) -> None:
+def _open_buff_for_manual_login() -> dict:
+    try:
+        opened = webbrowser.open(BUFF_ORIGIN, new=2)
+    except Exception as exc:
+        log(f"Buff 默认浏览器启动失败: {exc}", "warn", category="auth")
+        opened = False
+    message = "已在默认浏览器打开 Buff。" if opened else f"请在本机浏览器打开 {BUFF_ORIGIN}。"
+    return {
+        "ok": False,
+        "code": "manual_cookie_required",
+        "manual_cookie_required": True,
+        "default_browser_opened": opened,
+        "error": message + "登录后请手动粘贴 Cookie。",
+    }
+
+
+def _relogin_worker(relogin_type: str, start_result: Optional[dict] = None) -> None:
     global _relogin_playwright, _relogin_browser, _relogin_context, _relogin_error, _relogin_success, _relogin_thread
     p = None
     context = None
@@ -244,34 +255,36 @@ def _relogin_worker(relogin_type: str) -> None:
             buff_auth_lock_acquired = get_buff_auth_lock().acquire(blocking=False)
             if not buff_auth_lock_acquired:
                 _relogin_error = "另一项 Buff 登录或凭证更新正在进行，请稍后重试。"
-                _relogin_ready.set()
                 return
             checkout_block = buff_credential_replacement_block_reason()
             if checkout_block:
                 _relogin_error = checkout_block
-                _relogin_ready.set()
                 return
             browser_allowed, _browser_status, browser_message = (
                 browser_buff_verification_allowed()
             )
             if not browser_allowed:
                 _relogin_error = browser_message
-                _relogin_ready.set()
                 return
-        from playwright.sync_api import sync_playwright
-        p = sync_playwright().start()
         if relogin_type == "steam":
             cur = get_current_account()
             profile_dir = get_profile_dir(cur.get("id") if cur else None)
         else:
-            profile_dir = Path(__file__).resolve().parent.parent.parent / "config" / "playwright_buff"
+            profile_dir = BUFF_PROFILE_DIR
         profile_dir.mkdir(parents=True, exist_ok=True)
-        context, temp_profile_dir = _launch_relogin_context(p, profile_dir, relogin_type)
+        try:
+            from playwright.sync_api import sync_playwright
+            p = sync_playwright().start()
+            context, temp_profile_dir = _launch_relogin_context(p, profile_dir, relogin_type)
+        except Exception as exc:
+            if relogin_type != "buff" or start_result is None:
+                raise
+            log(f"Buff 自动登录窗口不可用，改用系统浏览器手动登录: {exc}", "warn", category="auth")
+            start_result.update(_open_buff_for_manual_login())
+            return
         page = context.pages[0] if context.pages else context.new_page()
-        url = "https://store.steampowered.com/login/" if relogin_type == "steam" else "https://buff.163.com/"
+        url = "https://store.steampowered.com/login/" if relogin_type == "steam" else BUFF_ORIGIN
         page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        if relogin_type == "steam":
-            pass
         with _relogin_lock:
             _relogin_playwright, _relogin_browser, _relogin_context = p, None, context
         _relogin_ready.set()
@@ -350,7 +363,6 @@ def _relogin_worker(relogin_type: str) -> None:
             _relogin_error = _friendly_browser_launch_error(e, relogin_type)
         else:
             _relogin_error = str(e)
-        _relogin_ready.set()
     finally:
         if context is not None:
             try:
@@ -364,15 +376,17 @@ def _relogin_worker(relogin_type: str) -> None:
                 pass
         if temp_profile_dir is not None:
             shutil.rmtree(temp_profile_dir, ignore_errors=True)
+        if buff_auth_lock_acquired:
+            get_buff_auth_lock().release()
         with _relogin_lock:
             _relogin_playwright = None
             _relogin_browser = None
             _relogin_context = None
             if _relogin_thread is threading.current_thread():
                 _relogin_thread = None
-        if buff_auth_lock_acquired:
-            get_buff_auth_lock().release()
-        _relogin_done.set()
+            _relogin_done.set()
+            # Report startup failures only once manual login can acquire the lock.
+            _relogin_ready.set()
 def _relogin_start(relogin_type: str):
     global _relogin_type, _relogin_error, _relogin_success, _relogin_playwright, _relogin_browser, _relogin_context, _relogin_thread
     profile = get_runtime_profile()
@@ -408,12 +422,15 @@ def _relogin_start(relogin_type: str):
         _relogin_ready.clear()
         _relogin_done.clear()
         _relogin_wake.clear()
-        t = threading.Thread(target=_relogin_worker, args=(relogin_type,), daemon=True)
+        start_result = {}
+        t = threading.Thread(target=_relogin_worker, args=(relogin_type, start_result), daemon=True)
         _relogin_thread = t
         t.start()
     if not _relogin_ready.wait(timeout=60):
         _relogin_wake.set()
         return {"ok": False, "error": "打开浏览器超时"}
+    if start_result:
+        return start_result
     if _relogin_error:
         return {"ok": False, "error": _relogin_error}
     msg = "请在弹出的浏览器中完成 Steam 登录" if relogin_type == "steam" else "请在弹出的浏览器中完成 Buff 登录/验证"

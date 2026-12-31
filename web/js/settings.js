@@ -694,12 +694,15 @@ function _showWizard(startAtBuffStep = false) {
           if (statusEl) statusEl.textContent = "✅ 浏览器已打开，请在其中完成 Buff 登录后点击「已完成登录」。";
           if (buffDoneBtn) buffDoneBtn.disabled = false;
         } else {
-          const saved = await promptManualCookieLogin("buff", r.error || "", { refreshAfterSave: false });
+          if (statusEl && r.manual_cookie_required) statusEl.textContent = r.error;
+          const saved = await promptBuffCookieFallback(r, false);
           if (saved) {
             if (statusEl) statusEl.textContent = "✅ Buff Cookie 已手动保存！";
             setTimeout(() => goToStep(currentStep + 1), 800);
           } else {
-            if (statusEl) statusEl.textContent = "❌ 打开失败：" + compactLoginError(r.error || "请检查运行环境");
+            if (statusEl) statusEl.textContent = r.manual_cookie_required
+              ? "尚未保存 Buff Cookie，可重新登录或跳过此步。"
+              : "❌ 打开失败：" + compactLoginError(r.error || "请检查运行环境");
             buffOpenBtn.disabled = false;
           }
         }

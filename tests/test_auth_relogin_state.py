@@ -90,10 +90,14 @@ def test_relogin_finish_surfaces_worker_error(monkeypatch):
     assert wake.is_set()
 
 
-def test_buff_auto_relogin_success_clears_auth_and_verification(monkeypatch):
-    from app.services import buff_auth
+@pytest.mark.parametrize("missing_bundled", [False, True])
+def test_buff_auto_relogin_success_clears_auth_and_verification(monkeypatch, tmp_path, missing_bundled):
+    from app.services import buff_auth, buff_browser
 
     calls = []
+    launches = []
+    monkeypatch.setattr(buff_auth, "BUFF_PROFILE_DIR", tmp_path)
+    monkeypatch.setattr(buff_browser, "_default_chromium_executable", lambda: "local-chrome")
 
     class FakePage:
         url = "https://buff.163.com/"
@@ -137,7 +141,10 @@ def test_buff_auto_relogin_success_clears_auth_and_verification(monkeypatch):
             return None
 
     class FakeChromium:
-        def launch_persistent_context(self, *args, **kwargs):
+        def launch_persistent_context(self, directory, **kwargs):
+            launches.append((directory, kwargs))
+            if missing_bundled and "executable_path" not in kwargs:
+                raise RuntimeError("Executable doesn't exist")
             return FakeContext()
 
     class FakePlaywright:
@@ -177,20 +184,94 @@ def test_buff_auto_relogin_success_clears_auth_and_verification(monkeypatch):
     result = buff_auth._try_buff_auto_relogin_impl()
 
     assert result[0] is True
+    options = dict(
+        headless=True,
+        chromium_sandbox=True,
+        args=["--no-proxy-server"],
+        user_agent="Test Browser/1.0",
+    )
+    expected = [(str(tmp_path), options)]
+    if missing_bundled:
+        expected.append((str(tmp_path), dict(options, executable_path="local-chrome")))
+    assert launches == expected
     assert ("auth", False) in calls
     assert ("verify", False, "") in calls
     assert ("clear_policy", "default") in calls
     assert ("cookie_urls", ["https://buff.163.com/"]) in calls
 
 
-def test_relogin_context_retries_with_temp_profile(monkeypatch, tmp_path):
+def test_buff_login_uses_default_browser_with_app_profile(monkeypatch, tmp_path):
+    from app.routes import auth
+    from app.services import buff_browser
+
+    launches = []
+    context = object()
+
+    def launch(directory, **options):
+        launches.append((directory, options))
+        if len(launches) == 1:
+            raise RuntimeError("Executable doesn't exist")
+        return context
+
+    monkeypatch.setattr(buff_browser, "_default_chromium_executable", lambda: "local-edge")
+    chromium = types.SimpleNamespace(launch_persistent_context=launch)
+    driver = types.SimpleNamespace(chromium=chromium)
+    assert auth._launch_relogin_context(driver, tmp_path, "buff") == (context, None)
+    options = dict(headless=False, chromium_sandbox=True, args=["--no-proxy-server"])
+    assert launches == [
+        (str(tmp_path), options),
+        (str(tmp_path), dict(options, executable_path="local-edge")),
+    ]
+
+
+@pytest.mark.parametrize("missing_package,opened", [(True, True), (False, True), (False, False)])
+def test_unavailable_browser_opens_buff_for_manual_login(monkeypatch, tmp_path, missing_package, opened):
+    from app.routes import auth
+    from app.services import buff_browser
+
+    urls = []
+
+    def open_browser(url, new):
+        urls.append(url)
+        return opened
+
+    def missing_browser(*args, **kwargs):
+        raise RuntimeError("Executable doesn't exist")
+
+    if missing_package:
+        monkeypatch.setitem(sys.modules, "playwright.sync_api", None)
+    else:
+        chromium = types.SimpleNamespace(launch_persistent_context=missing_browser)
+        driver = types.SimpleNamespace(chromium=chromium, stop=lambda: None)
+        api = types.SimpleNamespace(sync_playwright=lambda: types.SimpleNamespace(start=lambda: driver))
+        monkeypatch.setitem(sys.modules, "playwright.sync_api", api)
+        monkeypatch.setattr(buff_browser, "_default_chromium_executable", lambda: None)
+    monkeypatch.setattr(auth, "BUFF_PROFILE_DIR", tmp_path)
+    monkeypatch.setattr(auth.webbrowser, "open", open_browser)
+    monkeypatch.setattr(auth, "get_runtime_profile", lambda: types.SimpleNamespace(can_launch_headful_browser=True))
+    monkeypatch.setattr(auth, "buff_credential_replacement_block_reason", lambda: "")
+    result = auth.api_auth_buff_relogin_start()
+
+    assert urls == [auth.BUFF_ORIGIN]
+    assert result["ok"] is False
+    assert result["manual_cookie_required"] is True
+    assert result["default_browser_opened"] is opened
+    assert auth._relogin_thread is None
+    assert auth._relogin_context is None
+    lock = auth.get_buff_auth_lock()
+    assert lock.acquire(blocking=False)
+    lock.release()
+
+
+@pytest.mark.parametrize("login_type", ["steam", "buff"])
+def test_relogin_context_retries_with_temp_profile(monkeypatch, tmp_path, login_type):
     from app.routes import auth
 
     calls = []
 
     class FakeChromium:
         def launch_persistent_context(self, profile_dir, **kwargs):
-            calls.append(profile_dir)
+            calls.append((profile_dir, kwargs))
             if len(calls) == 1:
                 raise RuntimeError("BrowserType.launch_persistent_context: Target page, context or browser has been closed")
             return object()
@@ -200,13 +281,19 @@ def test_relogin_context_retries_with_temp_profile(monkeypatch, tmp_path):
 
     context, temp_dir = auth._launch_relogin_context(
         types.SimpleNamespace(chromium=FakeChromium()),
-        tmp_path / "playwright_buff",
-        "buff",
+        tmp_path / f"playwright_{login_type}",
+        login_type,
     )
 
     assert context is not None
     assert temp_dir == temp_profile
-    assert len(calls) == 2
+    options = dict(headless=False, chromium_sandbox=True)
+    if login_type == "buff":
+        options["args"] = ["--no-proxy-server"]
+    assert calls == [
+        (str(tmp_path / f"playwright_{login_type}"), options),
+        (str(temp_profile), options),
+    ]
 
 
 def test_browser_launch_error_is_user_friendly():

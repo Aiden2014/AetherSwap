@@ -205,6 +205,12 @@ async function promptManualCookieLogin(type, reason = "", options = {}) {
     return false;
   }
 }
+function promptBuffCookieFallback(result, refreshAfterSave = true) {
+  const message = result.manual_cookie_required
+    ? result.error + "\n在 Buff 页面打开开发者工具，选择「网络」并刷新页面。复制 buff.163.com 请求头中的 Cookie 值，需包含 session 和 csrf_token。保存前会在线验证。"
+    : "";
+  return promptManualCookieLogin("buff", message ? "" : result.error, { message, refreshAfterSave });
+}
 async function openBrowserAndLogin() {
   if (typeof runtimeCanLaunchBrowser === "function" && !runtimeCanLaunchBrowser()) {
     const saved = await promptManualCookieLogin(reloginType, "", {
@@ -219,6 +225,10 @@ async function openBrowserAndLogin() {
       toast("已打开浏览器", d.message || "");
       const btnOk = el("relogin-btn-ok");
       if (btnOk) btnOk.disabled = false;
+    } else if (reloginType === "buff" && d.manual_cookie_required) {
+      const btnOk = el("relogin-btn-ok");
+      if (btnOk) btnOk.disabled = true;
+      if (await promptBuffCookieFallback(d)) hideReloginModal();
     } else {
       toast("打开失败", compactLoginError(d.error || ""));
       const saved = await promptManualCookieLogin(reloginType, d.error || "");
